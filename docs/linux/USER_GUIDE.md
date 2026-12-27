@@ -28,7 +28,7 @@ Setups with several displays were tested with virtual displays only, not with re
 ### Arch Linux
 
 Download `frame-rust-git-*-x86_64.pkg.tar.zst` and `SHA256SUMS-arch.txt` from the same
-[GitHub release](https://github.com/aliumutidiz/frame-rust/releases) into an empty folder.
+[GitHub release](https://github.com/yavasilek/frame-rust/releases) into an empty folder.
 On an up-to-date Arch system, open a terminal in that folder and run the following.
 
 ```sh
@@ -42,7 +42,7 @@ GNOME users follow the extension setup below.
 
 ### Debian and Ubuntu
 
-Download the `frame-rust_<version>_amd64.deb` file from the project's [releases page](https://github.com/aliumutidiz/frame-rust/releases),
+Download the `frame-rust_<version>_amd64.deb` file from the project's [releases page](https://github.com/yavasilek/frame-rust/releases),
 or [build it yourself](../linux.md#packaging).
 
 1. Put the `.deb` file in your **Downloads** folder.

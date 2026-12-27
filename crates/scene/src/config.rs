@@ -626,7 +626,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             version: SETTINGS_SCHEMA_VERSION,
-            language: "auto".to_string(),
+            language: "ru".to_string(),
             quality_preset: "high".to_string(),
             target_fps: 30,
             render_scale_percent: 100,

@@ -42,7 +42,7 @@ use windows::core::PCWSTR;
 const USER_AGENT: &str = concat!(
     "frame-rust/",
     env!("CARGO_PKG_VERSION"),
-    " (https://github.com/aliumutidiz/frame-rust)"
+    " (https://github.com/yavasilek/frame-rust)"
 );
 const MAX_JSON_BYTES: usize = 8 * 1024 * 1024;
 const MAX_WALLPAPER_DOWNLOAD_BYTES: usize = 150 * 1024 * 1024;

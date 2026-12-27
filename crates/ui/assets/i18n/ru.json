@@ -900,5 +900,6 @@
   "yt.upToRes": "До {height}p",
   "yt.urlLabel": "Ссылка на видео YouTube",
   "yt.urlPlaceholder": "https://www.youtube.com/watch?v=... или https://youtu.be/...",
-  "yt.working": "Выполняется…"
+  "yt.working": "Выполняется…",
+  "linux.yt.toolOutdatedDetail": "YouTube часто меняется, и устаревший yt-dlp перестаёт работать. Обновите его через pipx или менеджер пакетов, затем нажмите «Проверить инструменты снова»."
 }

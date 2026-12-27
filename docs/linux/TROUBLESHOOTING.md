@@ -149,7 +149,7 @@ wallpapers stay.
 
 ## Report a bug
 
-Report at <https://github.com/aliumutidiz/frame-rust/issues>. Include:
+Report at <https://github.com/yavasilek/frame-rust/issues>. Include:
 
 - Your Ubuntu (or other system) version and GNOME version (`gnome-shell --version`).
 - The frame-rust version (`dpkg -s frame-rust | grep Version`).

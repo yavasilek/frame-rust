@@ -13,8 +13,8 @@
     </p>
   </description>
   <launchable type="desktop-id">io.github.frame_rust.Manager.desktop</launchable>
-  <url type="homepage">https://github.com/aliumutidiz/frame-rust</url>
-  <url type="bugtracker">https://github.com/aliumutidiz/frame-rust/issues</url>
+  <url type="homepage">https://github.com/yavasilek/frame-rust</url>
+  <url type="bugtracker">https://github.com/yavasilek/frame-rust/issues</url>
   <developer id="io.github.frame_rust">
     <name>frame-rust contributors</name>
   </developer>

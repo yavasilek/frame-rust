@@ -115,7 +115,7 @@ install_tree() {
     mkdir -p "$doc"
     cat >"$doc/copyright" <<COPYRIGHT
 Upstream-Name: frame-rust
-Source: https://github.com/aliumutidiz/frame-rust
+Source: https://github.com/yavasilek/frame-rust
 Copyright: 2026 frame-rust contributors
 License: GPL-3.0-only
 

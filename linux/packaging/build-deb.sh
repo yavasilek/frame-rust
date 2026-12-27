@@ -38,7 +38,7 @@ install_tree "$ROOT/usr"
 {
     echo "frame-rust ($VERSION) unstable; urgency=medium"
     echo
-    echo "  * Release notes: https://github.com/aliumutidiz/frame-rust/releases"
+    echo "  * Release notes: https://github.com/yavasilek/frame-rust/releases"
     echo
     echo " -- $MAINTAINER  $(date -u -R -d "@${SOURCE_DATE_EPOCH:-$(date +%s)}")"
 } | gzip -9n >"$ROOT/usr/share/doc/frame-rust/changelog.gz"
@@ -80,7 +80,7 @@ Recommends: va-driver-all, mesa-va-drivers, yt-dlp, ffmpeg, gnome-shell-extensio
 Suggests: qml6-module-qtwayland-compositor
 Section: utils
 Priority: optional
-Homepage: https://github.com/aliumutidiz/frame-rust
+Homepage: https://github.com/yavasilek/frame-rust
 Description: animated desktop wallpapers for Wayland (experimental)
  Plays scene, video, GIF, image, Live2D, stream and web wallpapers behind the desktop icons.
  Includes the GNOME Shell extension that GNOME sessions need. Enable it with

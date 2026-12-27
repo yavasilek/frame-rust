@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Version tag (vX.Y.Z), matching Cargo.toml"
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -12,6 +18,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   build-windows-release:
@@ -33,6 +40,12 @@ jobs:
           wix extension add -g WixToolset.UI.wixext/5.0.2
           wix extension add -g WixToolset.Util.wixext/5.0.2
 
+      - name: Validate tag and test
+        shell: bash
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          grep -qx "version = \"${RELEASE_TAG#v}\"" Cargo.toml
+          cargo test --locked --workspace
       - name: Build release binaries
         env:
           RUSTFLAGS: "-C target-feature=+crt-static"
@@ -67,7 +80,7 @@ jobs:
       - name: Stage release files, build MSI installer, and package portable ZIP
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}"
+          $tag = $env:RELEASE_TAG
           $ver = ($tag.TrimStart("v") -split "-")[0]
           New-Item -ItemType Directory -Force -Path dist/stage/bin | Out-Null
           Copy-Item target/release/frame-ui.exe dist/stage/frame-rust.exe
@@ -105,14 +118,19 @@ jobs:
       - name: Upload release assets to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          name: frame-rust ${{ github.ref_name }}
+          name: frame-rust ${{ env.RELEASE_TAG }}
+          tag_name: ${{ env.RELEASE_TAG }}
+          target_commitish: ${{ github.sha }}
           files: |
             dist/frame-rust-*-win64-setup.msi
             dist/frame-rust-*-win64-portable.zip
             dist/SHA256SUMS.txt
-          generate_release_notes: true
+          body: |
+            Независимый форк frame-rust. Русский язык по умолчанию; обновления Windows из yavasilek/frame-rust.
+            Сборка без Authenticode-подписи; SHA-256 приложен.
+            Оригинал: https://github.com/aliumutidiz/frame-rust (GPL-3.0-only).
           # 3.2.0 is checked by hand before it is offered to the in-app updater.
-          prerelease: ${{ github.ref_name == 'v3.5.0' }}
+          prerelease: false
 
   build-linux-release:
     name: Build Linux .deb
@@ -131,7 +149,7 @@ jobs:
 
       - name: Check that the tag matches the workspace version
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ env.RELEASE_TAG }}
         run: linux/packaging/check-release-tag.sh "$TAG"
 
       - name: Install Rust stable toolchain
@@ -162,11 +180,12 @@ jobs:
       - name: Upload release assets to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ env.RELEASE_TAG }}
           files: |
             dist/*.deb
             dist/SHA256SUMS-linux.txt
           fail_on_unmatched_files: true
-          prerelease: ${{ github.ref_name == 'v3.5.0' }}
+          prerelease: false
 
   build-arch-release:
     name: Build Arch Linux package
@@ -185,7 +204,7 @@ jobs:
 
       - name: Check that the tag matches the workspace version
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ env.RELEASE_TAG }}
         run: linux/packaging/check-release-tag.sh "$TAG"
 
       - name: Build Arch package
@@ -206,8 +225,9 @@ jobs:
       - name: Upload release assets to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ env.RELEASE_TAG }}
           files: |
             dist/frame-rust-git-*.pkg.tar.zst
             dist/SHA256SUMS-arch.txt
           fail_on_unmatched_files: true
-          prerelease: ${{ github.ref_name == 'v3.5.0' }}
+          prerelease: false

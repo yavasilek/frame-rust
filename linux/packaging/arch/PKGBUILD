@@ -4,7 +4,7 @@ pkgver=3.1.0.r708.g8eedb7be63a9
 pkgrel=1
 pkgdesc='Animated desktop wallpapers for Wayland (experimental)'
 arch=('x86_64')
-url='https://github.com/aliumutidiz/frame-rust'
+url='https://github.com/yavasilek/frame-rust'
 license=('GPL-3.0-only')
 depends=('alsa-lib' 'bubblewrap' 'ca-certificates' 'cairo' 'gdk-pixbuf2' 'glib2'
          'glibc' 'gtk3' 'gtk-layer-shell' 'hicolor-icon-theme' 'libgcc' 'libglvnd'

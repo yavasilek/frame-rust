@@ -8,7 +8,7 @@ future AUR submission.
 ## Install a release package
 
 Download `frame-rust-git-*-x86_64.pkg.tar.zst` and `SHA256SUMS-arch.txt` from the
-same [GitHub release](https://github.com/aliumutidiz/frame-rust/releases) into an
+same [GitHub release](https://github.com/yavasilek/frame-rust/releases) into an
 empty folder. On an up-to-date Arch installation, open a terminal in that folder
 and run the following.
 
