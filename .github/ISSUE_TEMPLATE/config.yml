@@ -1,8 +1,8 @@
 blank_issues_enabled: true
 contact_links:
-  - name: Releases & Downloads
-    url: https://github.com/aliumutidiz/frame-rust/releases
-    about: Check if a newer release already includes a fix before opening a report.
-  - name: Known Limitations
-    url: https://github.com/aliumutidiz/frame-rust#known-limitations
-    about: Current rendering caveats and unsupported features.
+  - name: Релизы и загрузки
+    url: https://github.com/yavasilek/frame-rust/releases
+    about: Перед сообщением об ошибке проверьте наличие новой версии.
+  - name: Известные ограничения
+    url: https://github.com/yavasilek/frame-rust/blob/main/README.en.md#known-limitations
+    about: Текущие ограничения рендеринга и неподдерживаемые возможности.
