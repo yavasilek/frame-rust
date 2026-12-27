@@ -1101,7 +1101,12 @@ mod tests {
                 .is_err()
         );
         assert!(parse_trusted_github_https_url("https://evil.example.com/a.msi").is_err());
-        assert!(parse_trusted_github_https_url("https://github.com/aliumutidiz/frame-rust/releases/download/v3.5.1/a.msi").is_err());
+        assert!(
+            parse_trusted_github_https_url(
+                "https://github.com/aliumutidiz/frame-rust/releases/download/v3.5.1/a.msi"
+            )
+            .is_err()
+        );
         assert!(parse_trusted_github_https_url("http://github.com/a.msi").is_err());
     }
 

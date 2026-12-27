@@ -461,7 +461,7 @@ fn yes() -> bool {
 pub struct AppSettings {
     /// Schema version for forward migrations.
     pub version: u32,
-    /// UI language code (`"auto"` on first launch, then `"en"`, `"zh-CN"`, `"tr"`, `"es"`, `"ar"`, `"fa"`, or `"ru"`).
+    /// UI language code (`"ru"` on first launch; also `"auto"`, `"en"`, `"zh-CN"`, `"tr"`, `"es"`, `"ar"`, `"fa"`, or `"ru"`).
     pub language: String,
     /// Quality preset identifier (`"low"`, `"medium"`, `"high"`, `"ultra"`, or `"custom"`).
     pub quality_preset: String,
@@ -1589,9 +1589,11 @@ mod tests {
     }
 
     #[test]
-    fn old_settings_without_language_use_system_default_and_zh_cn_persists() {
+    fn old_settings_without_language_use_russian_default_and_zh_cn_persists() {
         let legacy: AppSettings = serde_json::from_str(r#"{"target_fps": 45}"#).unwrap();
-        assert_eq!(legacy.language, "auto");
+        assert_eq!(legacy.language, "ru");
+        let explicit_auto: AppSettings = serde_json::from_str(r#"{"language": "auto"}"#).unwrap();
+        assert_eq!(explicit_auto.language, "auto");
 
         let mut cfg = AppSettings {
             language: "zh-cn".to_string(),
