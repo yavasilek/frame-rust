@@ -1101,8 +1101,7 @@ mod tests {
     #[test]
     fn rejects_untrusted_update_hosts() {
         assert!(
-            parse_trusted_github_https_url("https://github.com/yavasilek/frame-rust/a.msi")
-                .is_ok()
+            parse_trusted_github_https_url("https://github.com/yavasilek/frame-rust/a.msi").is_ok()
         );
         assert!(
             parse_trusted_github_https_url(
