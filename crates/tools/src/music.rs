@@ -235,6 +235,147 @@ fn resolve_music_config(
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RepeatAction {
+    None,
+    SendSetRepeat(bool),
+    SeekToStart,
+    RescuePreviousAndSeek,
+}
+
+#[derive(Debug, Default)]
+struct RepeatController {
+    enabled: bool,
+    track_key: Option<String>,
+    last_remaining: f64,
+    last_seen_at: Option<Instant>,
+    last_loop_at: Option<Instant>,
+    rescue_deadline: Option<Instant>,
+}
+
+impl RepeatController {
+    fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    fn reset(&mut self) {
+        self.enabled = false;
+        self.track_key = None;
+        self.last_remaining = f64::INFINITY;
+        self.last_seen_at = None;
+        self.last_loop_at = None;
+        self.rescue_deadline = None;
+    }
+
+    fn track_key_of(snap: &frame_audio::MediaMetadataSnapshot) -> String {
+        format!(
+            "{}|{}",
+            snap.title.trim().to_lowercase(),
+            snap.artist.trim().to_lowercase()
+        )
+    }
+
+    fn is_browser_source(source_app_id: &str) -> bool {
+        let low = source_app_id.to_ascii_lowercase();
+        low.contains("chrome")
+            || low.contains("msedge")
+            || low.contains("firefox")
+            || low.contains("brave")
+            || low.contains("opera")
+            || low.contains("vivaldi")
+            || low.contains("chromium")
+            || low.contains("zen")
+    }
+
+    /// Toggles Repeat for the currently playing track only. Returns the new enabled state.
+    fn toggle(&mut self, snap: &frame_audio::MediaMetadataSnapshot, now: Instant) -> bool {
+        if self.enabled {
+            self.reset();
+            return false;
+        }
+        if !snap.has_track_info() || snap.title.trim().is_empty() {
+            self.reset();
+            return false;
+        }
+        self.enabled = true;
+        self.track_key = Some(Self::track_key_of(snap));
+        self.last_remaining = if snap.duration_sec >= 8.0 {
+            (snap.duration_sec - snap.position_sec).max(0.0)
+        } else {
+            f64::INFINITY
+        };
+        self.last_seen_at = Some(now);
+        self.last_loop_at = None;
+        self.rescue_deadline = None;
+        true
+    }
+
+    /// Disables Repeat immediately on manual Previous/Next. Returns `true` if it was active.
+    fn cancel_on_manual_skip(&mut self) -> bool {
+        if self.enabled {
+            self.reset();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn tick(&mut self, snap: &frame_audio::MediaMetadataSnapshot, now: Instant) -> RepeatAction {
+        if !self.enabled {
+            return RepeatAction::None;
+        }
+        if !snap.has_track_info() || snap.title.trim().is_empty() {
+            self.reset();
+            return RepeatAction::SendSetRepeat(false);
+        }
+
+        let is_browser = Self::is_browser_source(&snap.source_app_id);
+        let key = Self::track_key_of(snap);
+        let loop_ready = self
+            .last_loop_at
+            .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(3));
+
+        if self.track_key.as_deref() != Some(key.as_str()) {
+            // If we already tried rescuing an auto-advance, wait briefly then turn Repeat off.
+            if let Some(deadline) = self.rescue_deadline {
+                if now >= deadline {
+                    self.reset();
+                    return RepeatAction::SendSetRepeat(false);
+                }
+                return RepeatAction::None;
+            }
+            // Rescue once only when a browser track ends naturally (<= 1.5s left, seen <= 2.5s ago).
+            let ended_naturally = is_browser
+                && loop_ready
+                && self.last_remaining <= 1.5
+                && self
+                    .last_seen_at
+                    .is_some_and(|t| now.duration_since(t) <= Duration::from_millis(2500));
+            if ended_naturally {
+                self.last_loop_at = Some(now);
+                self.rescue_deadline = Some(now + Duration::from_secs(2));
+                return RepeatAction::RescuePreviousAndSeek;
+            }
+            // Track changed intentionally (user clicked another song, closed tab, or woke from pause).
+            self.reset();
+            return RepeatAction::SendSetRepeat(false);
+        }
+
+        // Same track: clear any pending rescue and keep end-of-track telemetry fresh.
+        self.rescue_deadline = None;
+        if snap.state == frame_audio::MediaPlaybackState::Playing && snap.duration_sec >= 8.0 {
+            let remaining = (snap.duration_sec - snap.position_sec).max(0.0);
+            self.last_remaining = remaining;
+            self.last_seen_at = Some(now);
+            if is_browser && loop_ready && remaining <= 1.0 {
+                self.last_loop_at = Some(now);
+                return RepeatAction::SeekToStart;
+            }
+        }
+        RepeatAction::None
+    }
+}
+
 /// Runs the native low-power Now Playing / Music wallpaper behind desktop icons.
 pub(crate) fn cmd_run_music(args: &[String]) -> Result<(), String> {
     let dpi_status = enable_per_monitor_dpi_awareness();
@@ -379,6 +520,7 @@ pub(crate) fn cmd_run_music(args: &[String]) -> Result<(), String> {
     let mut next_frame = Instant::now();
     let start = Instant::now();
     let mut manual_paused = false;
+    let mut repeat = RepeatController::default();
     let mut was_all_paused = false;
     let mut windows_revealed = false;
     let mut rendered_frames: u64 = 0;
@@ -430,6 +572,7 @@ pub(crate) fn cmd_run_music(args: &[String]) -> Result<(), String> {
                                 render_cfg,
                                 &settings.music,
                             )?;
+                            fresh.renderer.set_repeat_enabled(repeat.is_enabled());
                             fresh
                                 .renderer
                                 .update_media(&fresh.gpu, smtc_monitor.latest());
@@ -550,12 +693,53 @@ pub(crate) fn cmd_run_music(args: &[String]) -> Result<(), String> {
                 }
                 bundle.renderer.set_hovered_control(hovered);
                 if clicked && let Some(btn) = hovered {
-                    let cmd = match btn {
-                        MusicControlButton::Previous => MediaTransportCommand::Previous,
-                        MusicControlButton::PlayPause => MediaTransportCommand::PlayPause,
-                        MusicControlButton::Next => MediaTransportCommand::Next,
-                    };
-                    smtc_monitor.send_transport(cmd);
+                    match btn {
+                        MusicControlButton::Previous => {
+                            if repeat.cancel_on_manual_skip() {
+                                bundle.renderer.set_repeat_enabled(false);
+                                smtc_monitor
+                                    .send_transport(MediaTransportCommand::SetRepeat(false));
+                            }
+                            smtc_monitor.send_transport(MediaTransportCommand::Previous);
+                        }
+                        MusicControlButton::PlayPause => {
+                            smtc_monitor.send_transport(MediaTransportCommand::PlayPause);
+                        }
+                        MusicControlButton::Next => {
+                            if repeat.cancel_on_manual_skip() {
+                                bundle.renderer.set_repeat_enabled(false);
+                                smtc_monitor
+                                    .send_transport(MediaTransportCommand::SetRepeat(false));
+                            }
+                            smtc_monitor.send_transport(MediaTransportCommand::Next);
+                        }
+                        MusicControlButton::Repeat => {
+                            let snap = smtc_monitor.latest();
+                            let enabled = repeat.toggle(&snap, Instant::now());
+                            bundle.renderer.set_repeat_enabled(enabled);
+                            smtc_monitor.send_transport(MediaTransportCommand::SetRepeat(enabled));
+                        }
+                    }
+                }
+            }
+
+            // Per-track Repeat controller: automatically disables Repeat when switching tracks
+            // or closing media, and loops browsers smoothly via `SeekToStart`.
+            if repeat.is_enabled() {
+                let snap = smtc_monitor.latest();
+                match repeat.tick(&snap, Instant::now()) {
+                    RepeatAction::None => {}
+                    RepeatAction::SendSetRepeat(enabled) => {
+                        bundle.renderer.set_repeat_enabled(enabled);
+                        smtc_monitor.send_transport(MediaTransportCommand::SetRepeat(enabled));
+                    }
+                    RepeatAction::SeekToStart => {
+                        smtc_monitor.send_transport(MediaTransportCommand::SeekToStart);
+                    }
+                    RepeatAction::RescuePreviousAndSeek => {
+                        smtc_monitor.send_transport(MediaTransportCommand::Previous);
+                        smtc_monitor.send_transport(MediaTransportCommand::SeekToStart);
+                    }
                 }
             }
 
@@ -665,6 +849,7 @@ pub(crate) fn cmd_run_music(args: &[String]) -> Result<(), String> {
             // Drop old surfaces BEFORE creating new swapchains on the same HWND.
             drop(bundle_opt.take());
             let mut fresh = MusicRenderBundle::build(&host, gpu_cfg, render_cfg, &settings.music)?;
+            fresh.renderer.set_repeat_enabled(repeat.is_enabled());
             fresh
                 .renderer
                 .update_media(&fresh.gpu, smtc_monitor.latest());
@@ -689,7 +874,115 @@ pub(crate) fn cmd_run_music(args: &[String]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::OutdatedDisplays;
+    use super::{OutdatedDisplays, RepeatAction, RepeatController};
+    use frame_audio::{MediaMetadataSnapshot, MediaPlaybackState};
+    use std::time::{Duration, Instant};
+
+    fn track(src: &str, title: &str, artist: &str, pos: f64, dur: f64) -> MediaMetadataSnapshot {
+        MediaMetadataSnapshot {
+            source_app_id: src.to_string(),
+            title: title.to_string(),
+            artist: artist.to_string(),
+            state: MediaPlaybackState::Playing,
+            position_sec: pos,
+            duration_sec: dur,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn repeat_disables_when_switching_tracks_in_browser() {
+        let mut r = RepeatController::default();
+        let t0 = Instant::now();
+        let song_a = track("Chrome", "Song A", "Artist A", 30.0, 200.0);
+        let song_b = track("Chrome", "Song B", "Artist B", 1.0, 180.0);
+
+        assert!(r.toggle(&song_a, t0));
+        assert_eq!(
+            r.tick(&song_a, t0 + Duration::from_secs(1)),
+            RepeatAction::None
+        );
+        assert_eq!(
+            r.tick(&song_b, t0 + Duration::from_secs(2)),
+            RepeatAction::SendSetRepeat(false)
+        );
+        assert!(!r.is_enabled());
+    }
+
+    #[test]
+    fn repeat_does_not_rescue_when_switching_with_4s_left() {
+        let mut r = RepeatController::default();
+        let t0 = Instant::now();
+        let song_a_near = track("Chrome", "Song A", "Artist A", 196.0, 200.0);
+        let song_b = track("Chrome", "Song B", "Artist B", 0.5, 210.0);
+
+        assert!(r.toggle(&song_a_near, t0));
+        assert_eq!(
+            r.tick(&song_b, t0 + Duration::from_millis(300)),
+            RepeatAction::SendSetRepeat(false)
+        );
+        assert!(!r.is_enabled());
+    }
+
+    #[test]
+    fn repeat_seeks_to_start_near_end_of_browser_track() {
+        let mut r = RepeatController::default();
+        let t0 = Instant::now();
+        let song_a = track("Chrome", "Song A", "Artist A", 100.0, 200.0);
+        let song_end = track("Chrome", "Song A", "Artist A", 199.3, 200.0);
+
+        assert!(r.toggle(&song_a, t0));
+        assert_eq!(
+            r.tick(&song_end, t0 + Duration::from_secs(1)),
+            RepeatAction::SeekToStart
+        );
+        assert_eq!(
+            r.tick(&song_end, t0 + Duration::from_millis(1200)),
+            RepeatAction::None
+        );
+    }
+
+    #[test]
+    fn repeat_rescues_once_then_disables_if_new_track_stays() {
+        let mut r = RepeatController::default();
+        let t0 = Instant::now();
+        let song_a_end = track("Chrome", "Song A", "Artist A", 199.0, 200.0);
+        let song_b = track("Chrome", "Song B", "Artist B", 0.2, 180.0);
+
+        assert!(r.toggle(&song_a_end, t0));
+        assert_eq!(
+            r.tick(&song_b, t0 + Duration::from_millis(400)),
+            RepeatAction::RescuePreviousAndSeek
+        );
+        assert_eq!(
+            r.tick(&song_b, t0 + Duration::from_millis(1000)),
+            RepeatAction::None
+        );
+        assert_eq!(
+            r.tick(&song_b, t0 + Duration::from_millis(2600)),
+            RepeatAction::SendSetRepeat(false)
+        );
+        assert!(!r.is_enabled());
+    }
+
+    #[test]
+    fn repeat_disables_on_manual_skip_and_when_media_closes() {
+        let mut r = RepeatController::default();
+        let t0 = Instant::now();
+        let song_a = track("Spotify.exe", "Song A", "Artist A", 20.0, 200.0);
+        let empty = MediaMetadataSnapshot::default();
+
+        assert!(r.toggle(&song_a, t0));
+        assert!(r.cancel_on_manual_skip());
+        assert!(!r.is_enabled());
+
+        assert!(r.toggle(&song_a, t0));
+        assert_eq!(
+            r.tick(&empty, t0 + Duration::from_secs(1)),
+            RepeatAction::SendSetRepeat(false)
+        );
+        assert!(!r.is_enabled());
+    }
 
     #[test]
     fn a_display_that_missed_a_frame_is_drawn_once_it_is_no_longer_paused() {

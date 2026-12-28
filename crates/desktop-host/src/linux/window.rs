@@ -272,6 +272,7 @@ impl WallpaperWindow {
         }
         {
             let mut inner = shared.lock();
+            inner.pointer_enabled = kind == BackendKind::Plasma;
             inner.viewport = viewport;
             inner.fallback_scale_120 = fallback_scale_120;
             inner.monitor_physical = (monitor.bounds.width(), monitor.bounds.height());

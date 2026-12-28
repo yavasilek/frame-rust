@@ -186,6 +186,9 @@ Log out and in to unload it from a running session.
 - The extension moves the wallpaper's actor into the shell's background group, above the stock
   background, so everything else (desktop icons, dock, windows) is painted above it. This relies
   on a shell internal (`Main.layoutManager._backgroundGroup`) that may change.
+- While a wallpaper is adopted, the extension inhibits unredirection (direct scan-out), because
+  Mutter would otherwise not paint the top bar and dock over a wallpaper that is alone on its
+  monitor. The inhibition is released while any monitor is fullscreen, so games keep scan-out.
 - **GNOME 46:** `Meta.Window.set_type` does not exist, so the extension fakes `skip_taskbar` and
   filters the app list instead. The wallpaper is still hidden from Alt-Tab, the overview and the
   dash (verified in the headless 46 shell), but the window is constrained to the work area: it is

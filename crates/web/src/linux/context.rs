@@ -6,8 +6,9 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Once, OnceLock};
@@ -84,14 +85,43 @@ fn sandbox_policy(works: bool, opted_out: bool) -> Result<bool> {
     }
 }
 
+/// Whether `path` resolves to an executable regular file (following symlinks).
+fn is_executable_file(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
+}
+
+/// Finds a sandbox helper at `primary_dir/<name>` first, falling back to absolute directories in
+/// `path_env`.
+fn find_tool_in(name: &str, primary_dir: &Path, path_env: Option<&OsStr>) -> Option<PathBuf> {
+    let primary = primary_dir.join(name);
+    if is_executable_file(&primary) {
+        return Some(primary);
+    }
+    let path = path_env?;
+    std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(name))
+        .find(|candidate| is_executable_file(candidate))
+}
+
+/// Finds a sandbox helper at `/usr/bin/<name>` first (preserving Ubuntu's AppArmor profile for
+/// `/usr/bin/bwrap`), falling back to `PATH` for NixOS and other non-FHS distributions.
+fn find_tool(name: &str) -> Option<PathBuf> {
+    find_tool_in(
+        name,
+        Path::new("/usr/bin"),
+        std::env::var_os("PATH").as_deref(),
+    )
+}
+
 /// Returns whether to sandbox web processes, probing once per process.
 fn sandbox_enabled() -> Result<bool> {
     static WORKS: OnceLock<bool> = OnceLock::new();
     let works = *WORKS.get_or_init(|| {
         // WebKit's own kill switch would silently override `set_sandbox_enabled`.
         std::env::var_os("WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS").is_none()
-            && Path::new("/usr/bin/xdg-dbus-proxy").is_file()
-            && probe(Path::new("/usr/bin/bwrap"), PROBE_TIMEOUT)
+            && find_tool("xdg-dbus-proxy").is_some()
+            && find_tool("bwrap").is_some_and(|bwrap| probe(&bwrap, PROBE_TIMEOUT))
     });
     let opted_out = std::env::var_os(OPT_OUT_VARIABLE).is_some_and(|v| v == "1");
     let enabled = sandbox_policy(works, opted_out)?;
@@ -180,18 +210,74 @@ mod tests {
     #[test]
     fn the_probe_reports_failure_and_never_hangs() {
         let timeout = Duration::from_millis(200);
-        assert!(probe(Path::new("/bin/true"), PROBE_TIMEOUT));
-        assert!(!probe(Path::new("/bin/false"), timeout));
         assert!(!probe(Path::new("/nonexistent/bwrap"), timeout));
         let dir = std::env::temp_dir().join(format!("frame_web_probe_{}", std::process::id()));
         fs::create_dir_all(&dir).expect("dir");
-        let hang = dir.join("hang");
-        fs::write(&hang, "#!/bin/sh\nexec sleep 30\n").expect("script");
-        fs::set_permissions(&hang, std::os::unix::fs::PermissionsExt::from_mode(0o700))
-            .expect("chmod");
+        let write_script = |name: &str, body: &str| {
+            let path = dir.join(name);
+            fs::write(&path, body).expect("script");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("chmod");
+            path
+        };
+        let ok = write_script("ok", "#!/bin/sh\nexit 0\n");
+        let fail = write_script("fail", "#!/bin/sh\nexit 1\n");
+        let hang = write_script("hang", "#!/bin/sh\nexec sleep 30\n");
+        assert!(probe(&ok, PROBE_TIMEOUT));
+        assert!(!probe(&fail, timeout));
         let start = Instant::now();
         assert!(!probe(&hang, timeout));
         assert!(start.elapsed() < Duration::from_secs(2));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_tool_prefers_primary_dir_and_falls_back_to_absolute_path_entries() {
+        let root = std::env::temp_dir().join(format!("frame_web_find_tool_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let primary = root.join("primary");
+        let bad_dir = root.join("bad");
+        let store = root.join("store");
+        let bin = root.join("bin");
+        for dir in [&primary, &bad_dir, &store, &bin] {
+            fs::create_dir_all(dir).expect("dir");
+        }
+
+        // Non-executable file and directory in earlier PATH entry must be skipped.
+        let non_exec = bad_dir.join("bwrap");
+        fs::write(&non_exec, "#!/bin/sh\n").expect("non_exec");
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).expect("chmod");
+        fs::create_dir(bad_dir.join("xdg-dbus-proxy")).expect("subdir");
+
+        // Real executables in store, exposed through symlinks in `bin` (as on NixOS).
+        let store_bwrap = store.join("bwrap");
+        fs::write(&store_bwrap, "#!/bin/sh\n").expect("store_bwrap");
+        fs::set_permissions(&store_bwrap, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let linked_bwrap = bin.join("bwrap");
+        std::os::unix::fs::symlink(&store_bwrap, &linked_bwrap).expect("symlink");
+
+        let path_env =
+            std::env::join_paths([Path::new(""), Path::new("."), &bad_dir, &bin]).expect("join");
+
+        // Missing from primary: resolves the executable symlink in PATH, skipping relative & non-exec entries.
+        assert_eq!(
+            find_tool_in("bwrap", &primary, Some(path_env.as_os_str())),
+            Some(linked_bwrap)
+        );
+        // Only a directory exists in PATH: ignored.
+        assert_eq!(
+            find_tool_in("xdg-dbus-proxy", &primary, Some(path_env.as_os_str())),
+            None
+        );
+
+        // Present in primary: preferred over PATH.
+        let primary_bwrap = primary.join("bwrap");
+        fs::write(&primary_bwrap, "#!/bin/sh\n").expect("primary_bwrap");
+        fs::set_permissions(&primary_bwrap, fs::Permissions::from_mode(0o755)).expect("chmod");
+        assert_eq!(
+            find_tool_in("bwrap", &primary, Some(path_env.as_os_str())),
+            Some(primary_bwrap)
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

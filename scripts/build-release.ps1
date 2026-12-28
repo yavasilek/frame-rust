@@ -58,6 +58,7 @@ if ($needsFetch) {
 Copy-Item "$TargetDir\release\frame-ui.exe" "$stage\frame-rust.exe"
 Copy-Item "$TargetDir\release\frame-tools.exe" "$stage\bin\frame-tools.exe"
 Copy-Item $mpvDll "$stage\bin\libmpv-2.dll"
+# Portable copies refuse to update to a zip with other files than these: see `FILES` in portable.rs.
 Copy-Item "LICENSE" "$stage\LICENSE"
 Copy-Item "THIRD_PARTY_NOTICES.txt" "$stage\THIRD_PARTY_NOTICES.txt"
 

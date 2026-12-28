@@ -35,7 +35,7 @@ use super::{DesktopEmbedTarget, DesktopHierarchySnapshot, EmbeddingMode, NativeW
 use crate::pause::evaluate_pause_states_with_fullscreen;
 use crate::{
     CursorSnapshot, DesktopHostConfig, DesktopHostError, HostFrameEvents, MonitorInfo,
-    MonitorTopologyDiff, PauseReason, Result, evaluate_app_rule_mute,
+    MonitorTopologyDiff, PauseReason, Result, evaluate_app_rule_mute, evaluate_window_mute,
 };
 
 /// How long startup (and window re-creation) waits for the first Wayland configure of each window.
@@ -82,6 +82,7 @@ pub struct DesktopHost {
     cursor_watch: Option<CursorWatch>,
     pause_states: Arc<HashMap<String, PauseReason>>,
     app_rule_mute: bool,
+    window_mute: bool,
     /// Names of the last focused application, so `/proc` is read once per focus change.
     foreground_names: Option<(AppIdentity, Vec<String>)>,
     system: SystemWatch,
@@ -172,6 +173,7 @@ impl DesktopHost {
             stage: stage_monitors(&layout, &monitors),
             pause_states: Arc::default(),
             app_rule_mute: false,
+            window_mute: false,
             foreground_names: None,
             system: SystemWatch::start(),
             monitors_cache: monitors,
@@ -220,8 +222,16 @@ impl DesktopHost {
         self.last_cursor.as_ref()
     }
 
-    /// Starts optional layer-shell tracking on demand and returns the latest cursor snapshot.
+    /// Starts optional cursor tracking on demand and returns the latest cursor snapshot.
     pub fn sample_cursor_now(&mut self) -> Option<&CursorSnapshot> {
+        if self.backend.kind() == BackendKind::Plasma {
+            // The private compositor delivers hover during poll_events. The
+            // snapshot from that dispatch is still current until the next poll.
+            if !self.state.pointer_requested && !self.connection_dead {
+                self.state.request_pointer(&self.queue.handle());
+            }
+            return self.last_cursor();
+        }
         if self.backend.kind() == BackendKind::WlrLayerShell {
             self.cursor_watch
                 .get_or_insert_with(CursorWatch::start)
@@ -423,6 +433,7 @@ impl DesktopHost {
         out.cursor = self.refresh_cursor();
         out.pause_states = Arc::clone(&self.pause_states);
         out.app_rule_mute = self.app_rule_mute;
+        out.window_mute = self.window_mute;
         out.quit_requested = quit_requested(
             self.windows.iter().map(WallpaperWindow::close_requested),
             self.connection_dead,
@@ -659,6 +670,16 @@ impl DesktopHost {
         };
         let policy = &self.config.pause_policy;
         self.app_rule_mute = evaluate_app_rule_mute(&signals, policy);
+        // Windows on outputs that this worker does not draw on count as well.
+        self.window_mute = (policy.mute_on_fullscreen || policy.mute_on_maximized) && {
+            let everywhere = signals::pause_signals(
+                &monitors_from_state(&self.state),
+                shell.as_ref(),
+                self.system.state(),
+                signals.foreground_exe.clone(),
+            );
+            evaluate_window_mute(&everywhere, policy)
+        };
         let evaluated: HashMap<_, _> = evaluate_pause_states_with_fullscreen(
             &self.monitors_cache,
             &signals,
@@ -675,7 +696,10 @@ impl DesktopHost {
 
     /// Projects the backend's latest cursor report; returns the snapshot only when it changed.
     fn refresh_cursor(&mut self) -> Option<CursorSnapshot> {
-        if self.backend.kind() == BackendKind::WlrLayerShell {
+        if matches!(
+            self.backend.kind(),
+            BackendKind::WlrLayerShell | BackendKind::Plasma
+        ) {
             let snapshot = self.focused_pointer_cursor().or_else(|| {
                 self.cursor_watch
                     .as_ref()

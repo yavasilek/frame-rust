@@ -38,6 +38,11 @@ $setup = Start-Process msiexec.exe -ArgumentList "/i `"$old`" /qn /norestart" -W
 if ($setup.ExitCode -ne 0) { throw "installing 0.0.1 failed: $($setup.ExitCode)" }
 if ((Get-InstalledVersion) -ne '0.0.1' -or -not (Test-Path $installed)) { throw '0.0.1 is not installed' }
 
+# Fresh install creates the desktop shortcut; deleting it before updating must keep it absent (#291).
+$desktopShortcut = Join-Path ([Environment]::GetFolderPath('Desktop')) 'frame-rust.lnk'
+if (-not (Test-Path $desktopShortcut)) { throw 'fresh install did not create desktop shortcut' }
+Remove-Item -Force $desktopShortcut
+
 # Where the app downloads an update to.
 $updates = Join-Path $env:TEMP 'frame-rust-updates'
 New-Item -ItemType Directory -Force -Path $updates | Out-Null
@@ -62,6 +67,7 @@ if (-not (Select-String -Path $log -Pattern 'msiexec exited with code 0' -Quiet)
 $version = Get-InstalledVersion
 if ($version -ne '0.0.2') { throw "expected 0.0.2 after the update, found '$version'" }
 if (Test-Path $download) { throw 'the downloaded installer was not removed' }
+if (Test-Path $desktopShortcut) { throw 'update recreated a deleted desktop shortcut (#291)' }
 
 Start-Sleep -Seconds 10
 $running = Get-Process frame-rust -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $installed }

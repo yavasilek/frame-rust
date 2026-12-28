@@ -35,7 +35,7 @@ use crate::monitor::{
 };
 use crate::pause::{
     PauseReason, describe_covering_window, evaluate_app_rule_mute, evaluate_pause_states,
-    sample_live_pause_signals,
+    evaluate_window_mute, sample_focused_app, sample_live_pause_signals,
 };
 use crate::raii::{
     FrameTimer, OwnedHwnd, PowerNotifyGuard, WindowClassGuard, WtsSessionNotifyGuard, to_wide_null,
@@ -102,6 +102,9 @@ pub struct DesktopHost {
     /// Whether [`Self::capture_wheel`] has raw mouse input on.
     capturing_wheel: bool,
     last_app_rule_mute: bool,
+    last_window_mute: bool,
+    /// Window of the application in use, while the policy pauses for any.
+    focused_app: Option<isize>,
     frame_timer: Option<FrameTimer>,
 }
 
@@ -236,6 +239,8 @@ impl DesktopHost {
             last_pause_states: Arc::new(HashMap::new()),
             capturing_wheel: false,
             last_app_rule_mute: false,
+            last_window_mute: false,
+            focused_app: None,
             frame_timer: FrameTimer::new(),
         };
         host.refresh_pause_states();
@@ -430,6 +435,7 @@ impl DesktopHost {
         }
         out.pause_states = Arc::clone(&self.last_pause_states);
         out.app_rule_mute = self.last_app_rule_mute;
+        out.window_mute = self.last_window_mute;
 
         Ok(out)
     }
@@ -561,10 +567,15 @@ impl DesktopHost {
 
         let locked = self.flags.session_locked.load(Ordering::Acquire);
         let query_fg_exe = !self.config.pause_policy.app_rules.is_empty();
-        let signals = sample_live_pause_signals(locked, &ignored, query_fg_exe);
+        let mut signals = sample_live_pause_signals(locked, &ignored, query_fg_exe);
+        if self.config.pause_policy.pause_on_focus {
+            self.focused_app = sample_focused_app(&ignored, self.focused_app);
+            signals.app_focused = self.focused_app.is_some();
+        }
         let evaluated =
             evaluate_pause_states(&self.monitors_cache, &signals, &self.config.pause_policy);
         self.last_app_rule_mute = evaluate_app_rule_mute(&signals, &self.config.pause_policy);
+        self.last_window_mute = evaluate_window_mute(&signals, &self.config.pause_policy);
 
         let unchanged = evaluated.len() == self.last_pause_states.len()
             && evaluated

@@ -1,7 +1,9 @@
 # Project Progress
 
 ## Current Phase
-- **v3.5.0 (2026-12-27)** — built from `main` as a pre-release until the owner has tried it; notes in `docs/releases/v3.5.0.md`. The entries below marked unreleased are part of it.
+- **v3.6.0 (2026-12-28)** — released; notes in `docs/releases/v3.6.0.md`. The entries below marked unreleased are part of it.
+- **Unreleased (`feat/widgets`, 2026-12-28)** — desktop widgets (Windows): `crates/widgets` (format `widget.json`, Direct2D software drawing, data sources, 15 bundled OFL typefaces), `frame-tools widgets` (a layered window per widget: drag, snap, lock, keep on top, opacity, click-through, fade or hide under the pointer, hidden under full screen programs, live reload), and the Widgets tab: a picture of the desktop to arrange them on, a panel (other designs, palettes, colours, typefaces, size, behaviour), saved arrangements, and a library. 74 designs in 11 sets, drawn after real things; the first 26 were thrown away. Measured on this machine: five plain widgets 9 MB private and 0.4% of a core, six heavy ones with seconds 21 MB and 4.4%. Guide: `docs/widgets/FORMAT.md`. Driven end to end in the real app through the browser's debugging protocol; not tried by hand, on two monitors, or with music playing. Not done: sharing as one file, a visual editor, a gallery, launchers.
+- **v3.5.0 (2026-12-27)** — released; notes in `docs/releases/v3.5.0.md`. The entries below marked unreleased are part of it.
 - **Unreleased (2026-12-27)** — `#279`, lights: spot, point and directional lights now follow what Wallpaper Engine draws (measured on test scenes: within 2 levels of 255): colour times intensity, `(1 - d/r)^exponent`, the cone between the inner and outer half angles, direction along `+X` turned by `angles`, parents and visibility. The disk cache of translated shaders now includes our injected lighting code in its key. Not done, both in `3477054430`: distance fog is not applied to flat image layers (its moon is about 12% brighter), and our bloom spreads more onto the roof.
 - **Unreleased (2026-12-27)** — `#279`, text layers against Wallpaper Engine: blend modes that need a shader now apply to text (the clock's dots invert the moon; 2, 7 and 31 are not applied, as Wallpaper Engine shows black mode-31 text as black); vertically centred text stands half an ascender below the middle (checked with five fonts, one, two and three lines); `systemfont_<family>` loads that family instead of Segoe UI. Open from `#279`: the four spot lights of `3477054430` are drawn as point lights, so its roof is too bright and the cat too dim.
 - **Unreleased (2026-12-27)** — `#272`: an HTTP proxy setting for YouTube (`yt-dlp --proxy`, mpv `http-proxy`; checked through a local proxy, not behind a real restrictive network). `#248`: the library's sort, size, folder and filters are remembered; Ctrl/Shift picks several wallpapers for folders and playlists. `#260`: optional wallpaper change when the app starts; random order and rotating through all wallpapers already existed. `#275`: shortcuts of one's own for playlists per display (Windows). Not tried: the shortcuts with real key presses on two monitors, the start option with a player running.
@@ -289,7 +291,25 @@
   - The README covers the Linux download, limits, build steps and measured memory, CPU and GPU use.
   - The answer to GNOME's global shortcut question is kept either way.
 
+- **Contributions and Windows bugs of 2026-12-28**:
+  - Taken: restoring the wallpaper of a display that comes back (#304), portable copies that update in place (#305), OLED care (#287), muting behind fullscreen or maximized windows on any display (#290) and a sharper cover in Now Playing (#296).
+  - Portable updates keep one backup, not all of them. Unpacking and swapping was run with an archive made as in `build-release.ps1`; a whole update from one release to the next was not.
+  - "Free GPU memory when paused" keeps the last picture on screen always; before, the wallpaper vanished unless "Create wallpaper cache" was on (#293). Checked on the desktop with `2370927443`, old and new build.
+  - New, off by default, Windows only: "Pause while an app is in use" (#299, #307) and "Pause all displays together" (#307). The first was checked on the desktop; the second only by tests, as there was one display.
+  - The clips of `MDLA0007` models are all read, not only the first, so the dancer of `3042809339` dances (#243).
+  - Parts of a 3D model that let things through are drawn after its solid parts, so the eyes and the hair of `3042809339` stay behind the face (#243). Its depth is still not written: a model drawn later can cover it from behind.
+
+- **Rotation time and random wallpapers** (discussion #303, 2026-12-28):
+  - "Custom time…" takes any number of minutes from 1 to 1440, for all displays or for one. Checked in a browser with sample data.
+  - Discover has "Random" for the Workshop: pages of the best rated wallpapers in a random order, none twice in one search. Checked against Steam.
+
+- **Seven more widget sets and glass** (2026-12-28):
+  - Frost, Aura, Trace, Forms, Tube, Papercut and Blueprint: 45 widgets, 119 in all.
+  - Paints: the wallpaper behind, blurred (`glass`), and `grain`; radial gradients with a centre; glow around letters; shadows of shapes. See `docs/widgets/FORMAT.md`.
+  - Five glass widgets: 13.5 MB private and 0.4% of a core over a wallpaper that stands still, 17.6 MB and 1.9% over a moving scene. Not tried: two monitors, and the glass while a widget is dragged.
+
 ## Next Up
+- **Pose of `3042809339`**: a click on the dancer should play a pose. `getAnimation()` of an animation layer is not there for scripts yet.
 - **`brightness` on image layers**: in test scenes Wallpaper Engine drew a textured layer the same with brightness 0, 0.5 and 1 (scene versions 1 and 5, HDR on and off). Only solid layers are changed so far (#197); check real wallpapers before changing images.
 - **Keyboard input for web wallpapers** (#111): keys such as `S` do not reach a wallpaper on the desktop, only the mouse does. The owner wants it later. It needs a keyboard listener, so limit it to when the desktop has the focus and weigh antivirus suspicion (#148).
 - **Scene music of `3861480883`** (#157): only the sound effects were reported to play; not tested here (not installed). The issue is closed until the reporter says it persists.

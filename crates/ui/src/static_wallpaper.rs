@@ -801,6 +801,12 @@ fn create_desktop_wallpaper_com() -> Result<IDesktopWallpaper, String> {
         .map_err(|e| format!("CoCreateInstance(DesktopWallpaper) failed: {e}"))
 }
 
+/// The file of the picture Windows shows on the desktop.
+#[must_use]
+pub fn windows_wallpaper() -> Option<PathBuf> {
+    query_spi_desktop_wallpaper()
+}
+
 fn query_spi_desktop_wallpaper() -> Option<PathBuf> {
     let mut buf = [0u16; 1024];
     // SAFETY: `buf` is a writable UTF-16 buffer of `buf.len()` `u16` elements for `SPI_GETDESKWALLPAPER`.

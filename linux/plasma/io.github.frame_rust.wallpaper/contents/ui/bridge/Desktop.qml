@@ -9,6 +9,35 @@ WaylandCompositor {
     socketName: "frame-rust-plasma-" + Date.now() + Math.floor(Math.random() * 1000000)
     property var clientsByTitle: []
 
+    // Keep one pending move across all screens. A monitor switch must cancel
+    // the previous screen's update so it cannot take pointer focus back.
+    property WaylandQuickItem hoverView
+    property WaylandSurface hoverSurface
+    property point hoverPosition
+    readonly property Timer hoverTimer: Timer {
+        interval: 8
+        onTriggered: desktop.sendHover()
+    }
+
+    function movePointer(item: WaylandQuickItem, local: point) {
+        if (hoverView !== item || hoverSurface !== item.surface) {
+            hoverTimer.stop()
+            hoverView = item
+            hoverSurface = item.surface
+            hoverPosition = local
+            sendHover()
+        } else if (hoverPosition !== local) {
+            hoverPosition = local
+            if (!hoverTimer.running)
+                hoverTimer.start()
+        }
+    }
+
+    function sendHover() {
+        if (hoverView && hoverSurface?.hasContent && hoverView.surface === hoverSurface)
+            hoverView.sendMouseMoveEvent(hoverView.mapToSurface(hoverPosition))
+    }
+
     XdgShell {
         onToplevelCreated: (toplevel, xdgSurface) => {
             desktop.clientsByTitle = desktop.clientsByTitle.concat([toplevel])

@@ -59,6 +59,43 @@ const HOST_PRELOAD_JS: &str = r#"
 })();
 "#;
 
+// WebKitGTK can deliver a final edge motion after GTK reports a leave.
+// Only a real GTK enter can resume native hover for that window.
+const PLASMA_HOVER_JS: &str = r#"
+(() => {
+  let outside = false;
+  let target = null;
+  function track(event) {
+    if (!event.isTrusted) return;
+    if (outside) {
+      event.stopImmediatePropagation();
+      return;
+    }
+    target = event.target;
+  }
+  for (const type of ["pointerover", "pointermove", "mouseover", "mousemove"]) {
+    window.addEventListener(type, track, true);
+  }
+  window.addEventListener("mouseout", event => {
+    if (event.isTrusted && !event.relatedTarget) target = null;
+  }, true);
+  window.__framePlasmaHover = inside => {
+    outside = !inside;
+    if (inside || !target) return;
+    const element = target.isConnected ? target : document.documentElement;
+    target = null;
+    const options = { view: window, clientX: -1, clientY: -1, pointerType: "mouse", isPrimary: true };
+    const out = { ...options, bubbles: true };
+    element.dispatchEvent(new PointerEvent("pointerout", out));
+    element.dispatchEvent(new MouseEvent("mouseout", out));
+    for (let node = element; node; node = node.parentElement) {
+      node.dispatchEvent(new PointerEvent("pointerleave", options));
+      node.dispatchEvent(new MouseEvent("mouseleave", options));
+    }
+  };
+})();
+"#;
+
 /// Asks the page to report once it has drawn a frame.
 const PRESENTED_PROBE_JS: &str =
     "window.__frameReportPresented && window.__frameReportPresented();";
@@ -421,6 +458,52 @@ pub struct WebWallpaperView {
     general_properties: RefCell<Option<(u32, String)>>,
 }
 
+fn watch_plasma_hover(widget: &webkit2gtk::WebView, origin: &str) {
+    use gtk::gdk::{EventMask, NotifyType};
+
+    widget.add_events(EventMask::ENTER_NOTIFY_MASK | EventMask::LEAVE_NOTIFY_MASK);
+    let forward = |inside: bool| {
+        let js = only_on_origin(origin, &format!("window.__framePlasmaHover?.({inside});"));
+        move |view: &webkit2gtk::WebView, event: &gtk::gdk::EventCrossing| {
+            if event.detail() != NotifyType::Inferior {
+                view.evaluate_javascript(
+                    &js,
+                    None,
+                    None,
+                    None::<&gtk::gio::Cancellable>,
+                    |result| {
+                        if let Err(error) = result {
+                            tracing::debug!(%error, "could not forward Plasma pointer crossing");
+                        }
+                    },
+                );
+            }
+            gtk::glib::Propagation::Proceed
+        }
+    };
+    widget.connect_enter_notify_event(forward(true));
+    widget.connect_leave_notify_event(forward(false));
+}
+
+// Keep all monitor windows on one Wayland connection so pointer leave and enter
+// are dispatched in order. GDK's display name may differ from the socket we opened.
+fn wallpaper_display(name: &str) -> Result<gtk::gdk::Display> {
+    thread_local! {
+        static DISPLAY: RefCell<Option<(String, gtk::gdk::Display)>> = const { RefCell::new(None) };
+    }
+    if let Some(display) = DISPLAY.with_borrow(|slot| {
+        slot.as_ref()
+            .filter(|(socket, display)| socket == name && !display.is_closed())
+            .map(|(_, display)| display.clone())
+    }) {
+        return Ok(display);
+    }
+    let display = gtk::gdk::Display::open(name)
+        .ok_or_else(|| WebError::WebView(format!("cannot open wallpaper display {name}")))?;
+    DISPLAY.set(Some((name.to_owned(), display.clone())));
+    Ok(display)
+}
+
 impl WebWallpaperView {
     /// Always fails on Linux: a Wayland surface cannot parent the web view. Use
     /// [`Self::build_for_monitor`].
@@ -448,14 +531,7 @@ impl WebWallpaperView {
         // GTK uses a separate connection from the host. A toplevel on the session
         // display here would cover Plasma's icons even with the native host embedded.
         if let Some(name) = target.private_display.as_deref() {
-            let display = gtk::gdk::DisplayManager::get()
-                .list_displays()
-                .into_iter()
-                .find(|d| !d.is_closed() && d.name() == name)
-                .or_else(|| gtk::gdk::Display::open(name))
-                .ok_or_else(|| {
-                    WebError::WebView(format!("cannot open wallpaper display {name}"))
-                })?;
+            let display = wallpaper_display(name)?;
             // Set the worker display before WebKit creates its shared context.
             gtk::gdk::DisplayManager::get().set_default_display(&display);
         }
@@ -479,6 +555,11 @@ impl WebWallpaperView {
             f32::from(config.render_scale_percent.clamp(50, 100)) / 100.0,
             !config.high_perf_gpu,
         );
+        let plasma = target.private_display.is_some();
+        if plasma {
+            // Register before the shim starts counting wallpaper mouse listeners.
+            shim_js.insert_str(0, PLASMA_HOVER_JS);
+        }
         if let Some(filter) = &config.css_filter {
             shim_js.push_str(&color_filter_js(filter));
         }
@@ -545,6 +626,9 @@ impl WebWallpaperView {
             .build_gtk(&window)
             .map_err(|e| WebError::WebView(e.to_string()))?;
 
+        if plasma {
+            watch_plasma_hover(&webview.webview(), origin.trim_end_matches('/'));
+        }
         let freezer = Freezer::new(webview.webview(), window.clone(), config.muted);
         harden(
             &webview.webview(),
@@ -587,8 +671,8 @@ impl WebWallpaperView {
             });
         }
         window.show_all();
-        // Opt-in layer-shell views and DevTools receive native input.
-        if !native_pointer_input && !config.devtools {
+        // Plasma forwards only passive hover on its private display.
+        if !native_pointer_input && !plasma && !config.devtools {
             window.input_shape_combine_region(Some(&gtk::cairo::Region::create()));
         }
         pump_events_for(Duration::ZERO);

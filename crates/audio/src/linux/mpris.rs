@@ -835,6 +835,8 @@ fn send_command(conn: &Connection, player: &mut Player, cmd: MediaTransportComma
         MediaTransportCommand::Previous => "Previous",
         MediaTransportCommand::PlayPause => "PlayPause",
         MediaTransportCommand::Next => "Next",
+        // Windows-only SMTC repeat/seek commands; Linux MPRIS support can follow separately.
+        MediaTransportCommand::SetRepeat(_) | MediaTransportCommand::SeekToStart => return,
     };
     let reply: zbus::Result<()> = call(conn, &player.owner, PATH, PLAYER, method, &());
     player.called(&reply);

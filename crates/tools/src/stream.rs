@@ -21,7 +21,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use frame_audio::OtherAudioMonitor;
 #[cfg(windows)]
 use frame_desktop_host::KillOnCloseJob;
 use frame_desktop_host::{
@@ -258,7 +257,6 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
     } else {
         build_pause_policy(&saved_settings, fullscreen_scope)
     };
-    let watch_other_audio = !base_muted && !synthetic && saved_settings.mute_on_other_audio;
 
     let _ = enable_per_monitor_dpi_awareness();
     // Keep `libmpv` windows visible from creation so `d3d11-flip` never stalls on an initially
@@ -401,7 +399,8 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
     );
 
     let mut revealed = ready_event.is_none();
-    let mut other_audio_mon = watch_other_audio.then(crate::start_other_audio_monitor);
+    let mut sound_rules =
+        crate::sound_rules::SoundRules::start(&saved_settings, !base_muted && !synthetic);
     let start = Instant::now();
     let pause_poll_interval = Duration::from_millis(500);
     let mut last_pause_check = Instant::now();
@@ -511,10 +510,8 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
             }
         }
 
-        let other_audio_active = other_audio_mon
-            .as_ref()
-            .is_some_and(OtherAudioMonitor::is_other_app_playing);
-        let eff_muted = base_muted || events.app_rule_mute || other_audio_active;
+        let eff_muted =
+            base_muted || events.app_rule_mute || sound_rules.silenced(events.window_mute);
         let all_paused = events.all_monitors_paused();
 
         if !trimmed_after_load && start.elapsed() >= Duration::from_secs(8) {
@@ -613,9 +610,7 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
                             let Some(delay) =
                                 delay.filter(|_| failures_before_play < FAILURES_BEFORE_FIRST_PLAY)
                             else {
-                                if let Some(ref mut mon) = other_audio_mon {
-                                    mon.stop();
-                                }
+                                sound_rules.stop();
                                 #[cfg(target_os = "linux")]
                                 if certificate_reported || player.certificate_failed() {
                                     return Err(format!(
@@ -840,16 +835,12 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
                         break;
                     }
                     if err.kind == ResolveErrorKind::Terminal {
-                        if let Some(ref mut mon) = other_audio_mon {
-                            mon.stop();
-                        }
+                        sound_rules.stop();
                         return Err(err.message);
                     }
                     consecutive_failures = consecutive_failures.saturating_add(1);
                     if consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
-                        if let Some(ref mut mon) = other_audio_mon {
-                            mon.stop();
-                        }
+                        sound_rules.stop();
                         return Err(format!(
                             "Stream disconnected after {MAX_CONSECUTIVE_FAILURES} retries: {}",
                             err.message
@@ -872,9 +863,7 @@ pub(crate) fn cmd_run_stream(args: &[String]) -> Result<(), String> {
         host.wait_for_events(if revealed { 500 } else { 50 });
     }
 
-    if let Some(ref mut mon) = other_audio_mon {
-        mon.stop();
-    }
+    sound_rules.stop();
     drop(players);
     drop(host);
     Ok(())

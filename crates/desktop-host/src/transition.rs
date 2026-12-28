@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap, CreateCompatibleDC,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, HBITMAP, HDC, ReleaseDC,
-    SelectObject,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, HALFTONE, HBITMAP, HDC, ReleaseDC,
+    SRCCOPY, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt,
 };
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -85,25 +85,49 @@ impl WindowPicture {
 /// The pictures of the wallpaper windows of the worker `pid`, one per monitor it covers.
 #[must_use]
 pub fn capture_wallpaper_windows(pid: u32) -> Vec<WindowPicture> {
-    wallpaper_windows(pid)
+    wallpaper_windows(Some(pid))
         .into_iter()
-        .filter_map(|(hwnd, monitor)| capture(hwnd, monitor))
+        .filter_map(|(hwnd, monitor)| capture(hwnd, monitor, MAX_SIDE))
         .collect()
 }
 
+/// A picture of the wallpaper on each monitor, shrunk to `side` at most, whichever process draws
+/// it. While one is replaced a monitor can be there twice, the upper one first.
+#[must_use]
+pub fn small_wallpaper_pictures(side: u32) -> Vec<WindowPicture> {
+    wallpaper_windows(None)
+        .into_iter()
+        .filter_map(|(hwnd, monitor)| capture(hwnd, monitor, side.max(1)))
+        .collect()
+}
+
+/// The windows that show wallpapers now, in any order that stays the same.
+#[must_use]
+pub fn wallpaper_window_ids() -> Vec<isize> {
+    let mut ids: Vec<isize> = wallpaper_windows(None)
+        .into_iter()
+        .map(|(hwnd, _)| hwnd.0 as isize)
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
 struct Search {
-    pid: u32,
+    /// Of this process, or of any.
+    pid: Option<u32>,
     found: Vec<(HWND, String)>,
 }
 
-fn wallpaper_windows(pid: u32) -> Vec<(HWND, String)> {
+fn wallpaper_windows(pid: Option<u32>) -> Vec<(HWND, String)> {
     unsafe extern "system" fn child(hwnd: HWND, lparam: LPARAM) -> BOOL {
         // SAFETY: `lparam` points to the `Search` of the enumeration that is running.
         let search = unsafe { &mut *(lparam.0 as *mut Search) };
         let mut owner = 0u32;
         // SAFETY: Read-only queries on the enumerated window, into local buffers.
         unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner)) };
-        if owner != search.pid || search.found.iter().any(|(h, _)| *h == hwnd) {
+        if search.pid.is_some_and(|pid| pid != owner)
+            || search.found.iter().any(|(h, _)| *h == hwnd)
+        {
             return BOOL(1);
         }
         let mut class = [0u16; 64];
@@ -148,6 +172,20 @@ struct Canvas {
     bitmap: HBITMAP,
 }
 
+impl Canvas {
+    fn new(width: u32, height: u32) -> Self {
+        // SAFETY: A screen DC, a memory DC and a bitmap that `drop` releases.
+        unsafe {
+            let screen = GetDC(None);
+            Self {
+                screen,
+                memory: CreateCompatibleDC(Some(screen)),
+                bitmap: CreateCompatibleBitmap(screen, width as i32, height as i32),
+            }
+        }
+    }
+}
+
 impl Drop for Canvas {
     fn drop(&mut self) {
         // SAFETY: Each handle was created for this canvas and is released once.
@@ -159,7 +197,8 @@ impl Drop for Canvas {
     }
 }
 
-fn capture(hwnd: HWND, monitor: String) -> Option<WindowPicture> {
+/// The window's picture, no side longer than `limit`.
+fn capture(hwnd: HWND, monitor: String, limit: u32) -> Option<WindowPicture> {
     // SAFETY: Read-only queries; a window that does not answer would hold up `PrintWindow`.
     if unsafe { IsHungAppWindow(hwnd) }.as_bool() {
         return None;
@@ -172,15 +211,15 @@ fn capture(hwnd: HWND, monitor: String) -> Option<WindowPicture> {
     if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE {
         return None;
     }
-    // SAFETY: A screen DC, a memory DC and a bitmap that `Canvas` releases.
-    let canvas = unsafe {
-        let screen = GetDC(None);
-        Canvas {
-            screen,
-            memory: CreateCompatibleDC(Some(screen)),
-            bitmap: CreateCompatibleBitmap(screen, width as i32, height as i32),
-        }
-    };
+    let canvas = Canvas::new(width, height);
+    let longest = width.max(height);
+    let small = (longest > limit).then(|| {
+        let shrink = |side: u32| (u64::from(side) * u64::from(limit) / u64::from(longest)) as u32;
+        (shrink(width).max(1), shrink(height).max(1))
+    });
+    let (full_width, full_height) = (width, height);
+    let (width, height) = small.unwrap_or((width, height));
+    let shrunk = small.map(|(w, h)| Canvas::new(w, h));
     let mut bgra = vec![0u8; width as usize * height as usize * 4];
     let mut info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
@@ -200,13 +239,33 @@ fn capture(hwnd: HWND, monitor: String) -> Option<WindowPicture> {
     let rows = unsafe {
         let previous = SelectObject(canvas.memory, canvas.bitmap.into());
         let printed = PrintWindow(hwnd, canvas.memory, PW_RENDERFULLCONTENT).as_bool();
+        if let Some(shrunk) = &shrunk {
+            let before = SelectObject(shrunk.memory, shrunk.bitmap.into());
+            SetStretchBltMode(shrunk.memory, HALFTONE);
+            let _ = SetBrushOrgEx(shrunk.memory, 0, 0, None);
+            let _ = StretchBlt(
+                shrunk.memory,
+                0,
+                0,
+                width as i32,
+                height as i32,
+                Some(canvas.memory),
+                0,
+                0,
+                full_width as i32,
+                full_height as i32,
+                SRCCOPY,
+            );
+            SelectObject(shrunk.memory, before);
+        }
         SelectObject(canvas.memory, previous);
         if !printed {
             return None;
         }
+        let from = shrunk.as_ref().unwrap_or(&canvas);
         GetDIBits(
-            canvas.memory,
-            canvas.bitmap,
+            from.memory,
+            from.bitmap,
             0,
             height,
             Some(bgra.as_mut_ptr().cast::<c_void>()),

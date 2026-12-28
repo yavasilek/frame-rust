@@ -26,6 +26,9 @@
 //  * Otherwise (GNOME 46): fake `skip_taskbar` and filter the window's app out of
 //    `Shell.AppSystem.get_running`.
 //
+// While a wallpaper is adopted and nothing is fullscreen, unredirection is inhibited: Mutter
+// would otherwise scan the wallpaper out directly and not paint the top bar and dock.
+//
 // Written from the GNOME Shell / Mutter / Clutter API documentation. No subprocesses, no
 // unsafe mode, no eval.
 
@@ -128,6 +131,7 @@ export default class FrameRustWallpaper extends Extension {
         this._lastState = null;      // printed form of the last state sent
         this._connectors = null;     // Map monitor index -> connector
         this._connectorSource = 0;   // pending retry of a failed connector read
+        this._unredirectInhibited = false; // whether we hold an unredirect inhibition
 
         if (!this._useDesktopType)
             this._installFallbackPatches();
@@ -138,6 +142,7 @@ export default class FrameRustWallpaper extends Extension {
         this._connect(global.display, 'notify::focus-window', () => this._onFocusChanged());
         this._connect(Main.layoutManager, 'monitors-changed', () => this._onMonitorsChanged());
         this._connect(global.display, 'window-created', () => this._scheduleState());
+        this._connect(global.display, 'in-fullscreen-changed', () => this._syncUnredirect());
         // Windows that exist already (extension enabled after the worker started, or re-enabled
         // after the lock screen).
         for (const actor of global.get_window_actors())
@@ -158,6 +163,8 @@ export default class FrameRustWallpaper extends Extension {
         for (const [obj, id] of this._handlers)
             this._safeDisconnect(obj, id);
         this._handlers = [];
+        // After the handlers are gone, so that nothing can take the inhibition again.
+        this._setUnredirectInhibited(false);
 
         this._clearPrevFocus();
         this._disconnectCursor();
@@ -594,6 +601,7 @@ export default class FrameRustWallpaper extends Extension {
         // The adopted state dies with the window; nothing to restore.
         if (entry.adopted)
             this._dropAdoptedSignals(entry.adopted);
+        this._syncUnredirect();
         if (this._prevFocus === w)
             this._clearPrevFocus();
     }
@@ -609,6 +617,7 @@ export default class FrameRustWallpaper extends Extension {
         if (!this._isRegisteredPid(w.get_pid()))
             return;
         entry.adopted = this._adopt(w);
+        this._syncUnredirect();
     }
 
     // ---------------------------------------------------------------- adoption
@@ -739,6 +748,41 @@ export default class FrameRustWallpaper extends Extension {
         return this._watched.get(w)?.adopted != null;
     }
 
+    // ---------------------------------------------------------------- unredirect
+
+    // A monitor-sized wallpaper alone on its monitor is a direct scan-out candidate: Mutter then
+    // does not paint the stage, and the top bar and dock vanish. Hold an inhibition while a
+    // wallpaper is adopted, but not while a monitor is fullscreen, so games keep direct scan-out.
+    // Idempotent: called after every change of the adopted windows or of the fullscreen state.
+    _syncUnredirect() {
+        let fullscreen = false;
+        for (let i = 0; i < global.display.get_n_monitors(); i++)
+            fullscreen ||= global.display.get_monitor_in_fullscreen(i);
+        this._setUnredirectInhibited(!fullscreen && this._adoptedStates().length > 0);
+    }
+
+    // Mutter counts these calls and other extensions hold their own inhibitions, so ours is
+    // tracked: one disable, matched by exactly one enable. GNOME 48+ has the calls on the
+    // compositor, older versions in `Meta`.
+    _setUnredirectInhibited(inhibit) {
+        if (inhibit === this._unredirectInhibited)
+            return;
+        if (global.compositor?.disable_unredirect) {
+            if (inhibit)
+                global.compositor.disable_unredirect();
+            else
+                global.compositor.enable_unredirect();
+        } else if (Meta.disable_unredirect_for_display) {
+            if (inhibit)
+                Meta.disable_unredirect_for_display(global.display);
+            else
+                Meta.enable_unredirect_for_display(global.display);
+        } else {
+            return;
+        }
+        this._unredirectInhibited = inhibit;
+    }
+
     // ---------------------------------------------------------------- focus
 
     _onFocusChanged() {
@@ -803,6 +847,7 @@ export default class FrameRustWallpaper extends Extension {
     _onMonitorsChanged() {
         for (const st of this._adoptedStates())
             this._place(st);
+        this._syncUnredirect();
         this._emit('MonitorsChanged', null, null);
         if (this._stateHandlers.length > 0)
             this._loadConnectors(CONNECTOR_RETRIES);

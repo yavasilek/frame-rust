@@ -32,8 +32,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PBT_APMSUSPEND, PM_REMOVE, PeekMessageW, PostMessageW, RegisterClassW, RegisterWindowMessageW,
     SetForegroundWindow, SetMenuInfo, SetWindowLongPtrW, TPM_LEFTBUTTON, TPM_NONOTIFY,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WM_APP,
-    WM_DRAWITEM, WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MEASUREITEM, WM_NULL,
-    WM_POWERBROADCAST, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
+    WM_DISPLAYCHANGE, WM_DRAWITEM, WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MEASUREITEM,
+    WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
 };
 use windows::core::PCWSTR;
 
@@ -90,6 +90,7 @@ struct TraySharedState {
     tooltip: String,
     taskbar_created_msg: u32,
     needs_readd: bool,
+    display_changed: bool,
     queue: VecDeque<TrayCommand>,
     active_menu: Option<ActiveMenuRenderState>,
 }
@@ -282,6 +283,7 @@ impl SystemTrayIcon {
             tooltip: tooltip.to_string(),
             taskbar_created_msg,
             needs_readd: false,
+            display_changed: false,
             queue: VecDeque::new(),
             active_menu: None,
         }));
@@ -394,6 +396,11 @@ impl SystemTrayIcon {
                 self.icon_added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() };
             }
         }
+    }
+
+    /// Returns whether the desktop layout changed since the last call.
+    pub fn take_display_change(&mut self) -> bool {
+        std::mem::take(&mut self.state.borrow_mut().display_changed)
     }
 
     /// Pumps pending Win32 messages for the tray window (non-blocking) and drains queued commands.
@@ -621,6 +628,13 @@ unsafe extern "system" fn tray_wnd_proc(
     if !ptr.is_null() {
         // SAFETY: Pointer is non-null and cleared in `SystemTrayIcon::drop` before deallocation.
         let state_cell = unsafe { &*ptr };
+
+        if msg == WM_DISPLAYCHANGE
+            && let Ok(mut st) = state_cell.try_borrow_mut()
+        {
+            st.display_changed = true;
+            return LRESULT(0);
+        }
 
         if msg == WM_MEASUREITEM {
             let mis_ptr = lparam.0 as *mut MEASUREITEMSTRUCT;

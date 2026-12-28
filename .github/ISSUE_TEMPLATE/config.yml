@@ -4,5 +4,5 @@ contact_links:
     url: https://github.com/yavasilek/frame-rust/releases
     about: Перед сообщением об ошибке проверьте наличие новой версии.
   - name: Известные ограничения
-    url: https://github.com/yavasilek/frame-rust/blob/main/README.en.md#known-limitations
+    url: https://github.com/yavasilek/frame-rust/blob/main/README.md#производительность-и-ограничения
     about: Текущие ограничения рендеринга и неподдерживаемые возможности.

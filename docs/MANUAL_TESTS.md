@@ -487,4 +487,37 @@ Needs two displays of the same aspect ratio.
 - [ ] Change sort, thumbnail size, folder and filters, close to the tray and open again: all are as left.
 - [ ] Ctrl+click and Shift+click pick several wallpapers; the right-click menu adds them to a folder and a playlist, and Escape unpicks.
 - [ ] Playlists: "Change when frame-rust starts" on, quit and start: another wallpaper shows, and nothing changes after "Stop".
+- [ ] Playlists, OLED care: turn it on with rotation off and set `maxMinutes` of `oledCare` in `settings.json` to 5: each display that is on changes after five minutes, also when the app was restarted in between; one that is off, or whose playlist is Off, keeps its wallpaper.
 - [ ] Settings, Hotkeys: add shortcuts for two playlists on one display and "next" on all; each works with the app in the tray, `Ctrl+C` is refused.
+
+## Widgets (Windows)
+- [ ] Widgets tab: the picture is your desktop, with the wallpaper that runs. The Library switch opens the library; a click adds, Desktop shows it on the picture and on the desktop.
+- [ ] The picture is sharp, and follows within a few seconds when another wallpaper is applied (video, scene, web, picture; also while paused).
+- [ ] Right click on a widget in the picture: duplicate, hide, lock, centre, remove; Undo or Ctrl+Z brings a removed one back to its place. Escape leaves the library.
+- [ ] The panel's edge can be dragged; its width is kept after a restart, a double click restores it.
+- [ ] Moving and sizing on the picture moves and sizes the real one within a second, and dragging on the desktop shows on the picture when the tab is opened again.
+- [ ] Panel: another design keeps the place; palettes, colours, a typeface, size and opacity show at once.
+- [ ] Under the pointer: faint, hidden. Click what is behind it. Lock. Keep on top.
+- [ ] Save an arrangement, change things, use it again.
+- [ ] Win+D leaves widgets on screen; a full screen video or game hides them; they return after.
+- [ ] Music: the cassette, tuner and turntable follow the player and their drawn buttons work; VU needles move with sound and fall to rest.
+- [ ] Weather: a typed city shows within a few seconds. World clock: other cities' times are right.
+- [ ] Two monitors with different scaling: pick each in the bar, move a widget to the other.
+- [ ] Removing the last widget ends `frame-tools widgets`; quitting the app ends it too.
+
+## Pause rules, portable updates and returning displays (#293, #299, #304, #305, #307)
+
+- [ ] "Free GPU memory when paused" on, "Create wallpaper cache" off, a scene running: with a maximized window that lets the desktop show, or the pause rule below, the last picture stays and nothing turns black.
+- [ ] "Pause while an app is in use": the wallpaper stops when a small window has the focus, also after a click on the taskbar, and goes on when the desktop is clicked. The app's own window does not stop it.
+- [ ] Two displays, "Pause all displays together": a maximized window on either stops both.
+- [ ] Two displays with a wallpaper each: unplug one and plug it in again; its wallpaper is back within a few seconds and the other never restarted.
+- [ ] A portable copy of the previous release updates itself, starts again, and has one `.frame-rust-backup-*` folder.
+- [ ] Playlists, "Custom time…": type 1 and press Enter; the wallpaper changes after a minute. The time is still there after a restart.
+- [ ] Discover, Workshop, "Random": other wallpapers each time it is chosen; scrolling loads more; filters still apply.
+
+## Glass widgets (Windows)
+
+- [ ] A widget of the set Frost shows what is behind it, blurred, and follows when it is dragged and when the wallpaper changes (video, scene, picture, and Windows' own).
+- [ ] White letters on it can be read on a very bright wallpaper, and dark ones (palette Milk) on a dark one.
+- [ ] In the Widgets tab the library and the desktop's picture show the glass too, also after another wallpaper is applied.
+- [ ] Two monitors with different wallpapers: glass shows the one it is on.

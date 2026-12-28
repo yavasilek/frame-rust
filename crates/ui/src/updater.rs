@@ -22,6 +22,10 @@ use windows::Win32::Networking::WinHttp::{
 #[cfg(windows)]
 use windows::core::PCWSTR;
 
+#[cfg(windows)]
+#[path = "portable.rs"]
+pub(crate) mod portable;
+
 /// GitHub repository queried for official releases.
 pub const GITHUB_REPO_OWNER: &str = "yavasilek";
 /// GitHub repository name queried for official releases.
@@ -39,6 +43,9 @@ pub struct UpdateCheckResult {
     pub latest_version: Option<String>,
     /// True strictly when `latest_version > current_version`.
     pub update_available: bool,
+    /// Matching Windows portable ZIP. The UI only needs the name and size.
+    #[cfg(windows)]
+    pub portable: Option<portable::Asset>,
     /// Direct download URL for the preferred `.msi` installer (if attached to the release).
     pub msi_url: Option<String>,
     /// Suggested filename for the `.msi` installer.
@@ -178,6 +185,8 @@ pub fn check_for_updates() -> UpdateCheckResult {
             current_version: CURRENT_VERSION.to_string(),
             latest_version: None,
             update_available: false,
+            #[cfg(windows)]
+            portable: None,
             msi_url: None,
             msi_name: None,
             msi_size_bytes: None,
@@ -230,6 +239,8 @@ pub fn parse_github_release_json(json: &str, current_version: &str) -> UpdateChe
                 current_version: current_version.to_string(),
                 latest_version: None,
                 update_available: false,
+                #[cfg(windows)]
+                portable: None,
                 msi_url: None,
                 msi_name: None,
                 msi_size_bytes: None,
@@ -249,6 +260,8 @@ pub fn parse_github_release_json(json: &str, current_version: &str) -> UpdateChe
             current_version: current_version.to_string(),
             latest_version: None,
             update_available: false,
+            #[cfg(windows)]
+            portable: None,
             msi_url: None,
             msi_name: None,
             msi_size_bytes: None,
@@ -288,6 +301,8 @@ pub fn parse_github_release_json(json: &str, current_version: &str) -> UpdateChe
 
     UpdateCheckResult {
         current_version: current_version.to_string(),
+        #[cfg(windows)]
+        portable: portable::Asset::select(&parsed),
         latest_version: Some(parsed.tag_name),
         update_available,
         msi_url: msi_asset.map(|a| a.browser_download_url.clone()),
@@ -310,8 +325,7 @@ pub fn parse_github_release_json(json: &str, current_version: &str) -> UpdateChe
 /// Returns `true` when the currently running `frame-rust.exe` appears to be running from a
 /// portable `.zip` extraction rather than the standard per-user MSI install directory
 /// (`%LOCALAPPDATA%\Programs\frame-rust\`, or legacy `%LOCALAPPDATA%\frame-rust\`). Portable
-/// builds open the release page instead of running `msiexec` so updating never creates a duplicate
-/// installation.
+/// builds only install verified ZIP assets, never a second copy through `msiexec`.
 #[cfg(windows)]
 #[must_use]
 pub fn is_portable_install() -> bool {

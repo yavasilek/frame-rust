@@ -12,12 +12,12 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use frame_audio::OtherAudioMonitor;
 use frame_desktop_host::{DesktopHost, WallpaperWindow};
 use frame_video::{MpvLibrary, StillPicture, VideoPlayerConfig, VideoScaleMode};
 
 use crate::own_music::OwnMusic;
 use crate::parse_str_flag;
+use crate::sound_rules::SoundRules;
 
 /// What the worker does besides showing the picture.
 pub(crate) struct Session<'a> {
@@ -26,7 +26,7 @@ pub(crate) struct Session<'a> {
     pub(crate) ready_event: Option<&'a str>,
     pub(crate) music: Option<OwnMusic>,
     pub(crate) muted: bool,
-    pub(crate) other_audio: Option<OtherAudioMonitor>,
+    pub(crate) sound_rules: SoundRules,
 }
 
 /// Whether `media` may be a picture that [`Pictures::draw`] shows as a player with `config`
@@ -201,20 +201,16 @@ impl<'a> Pictures<'a> {
                 eprintln!("Picture warning: {error}");
             }
             if let Some(music) = session.music.as_mut() {
-                let other = session
-                    .other_audio
-                    .as_ref()
-                    .is_some_and(OtherAudioMonitor::is_other_app_playing);
                 music.update(
                     events.all_monitors_paused(),
-                    session.muted || events.app_rule_mute || other,
+                    session.muted
+                        || events.app_rule_mute
+                        || session.sound_rules.silenced(events.window_mute),
                 );
             }
             host.wait_for_events(500);
         }
-        if let Some(monitor) = session.other_audio.as_mut() {
-            monitor.stop();
-        }
+        session.sound_rules.stop();
         println!(
             "Stopped picture wallpaper cleanly after {:.2}s.",
             start.elapsed().as_secs_f32()

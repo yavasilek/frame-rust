@@ -43,6 +43,13 @@
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/yavasilek/frame-rust" />
     <Property Id="ARPHELPLINK" Value="https://github.com/yavasilek/frame-rust/issues" />
 
+    <!-- Check whether the user kept the desktop shortcut so upgrades never recreate a deleted one (#291) -->
+    <Property Id="DESKTOP_SHORTCUT_EXISTS" Secure="yes">
+      <DirectorySearch Id="SearchDesktopDir" Path="[DesktopFolder]" Depth="0">
+        <FileSearch Id="SearchDesktopLnk" Name="frame-rust.lnk" />
+      </DirectorySearch>
+    </Property>
+
     <StandardDirectory Id="LocalAppDataFolder">
       <Directory Id="ProgramsDir" Name="Programs">
         <Directory Id="INSTALLFOLDER" Name="frame-rust">
@@ -89,7 +96,11 @@
         <RegistryValue Root="HKCU" Key="Software\frame-rust" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
       </Component>
 
-      <Component Id="DesktopShortcut" Directory="DesktopFolder" Guid="F75B3C47-AE84-4DB6-C165-BD7E4F8A5B06">
+      <Component
+        Id="DesktopShortcut"
+        Directory="DesktopFolder"
+        Guid="F75B3C47-AE84-4DB6-C165-BD7E4F8A5B06"
+        Condition="(NOT WIX_UPGRADE_DETECTED AND NOT Installed) OR DESKTOP_SHORTCUT_EXISTS">
         <Shortcut
           Id="DesktopAppShortcut"
           Name="frame-rust"

@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use frame_audio::{
-    MediaMetadataSnapshot, MediaPlaybackState as AudioMediaPlaybackState, OtherAudioMonitor,
-    SmtcMediaMonitor, WasapiLoopbackCapture,
+    MediaMetadataSnapshot, MediaPlaybackState as AudioMediaPlaybackState, SmtcMediaMonitor,
+    WasapiLoopbackCapture,
 };
 use frame_desktop_host::{
     DesktopHost, DesktopHostConfig, FullscreenPauseScope, PausePolicy, SurfaceCompositionHint,
@@ -85,7 +85,6 @@ pub fn cmd_run_web(args: &[String]) -> Result<(), String> {
     } else {
         crate::build_pause_policy(&saved_settings, fullscreen_scope)
     };
-    let watch_other_audio = !synthetic && saved_settings.mute_on_other_audio;
     let interactive = !synthetic
         && !has_flag(flag_args, "--no-interactive")
         && (has_flag(flag_args, "--interactive") || saved_settings.allow_web_pointer_input);
@@ -227,7 +226,7 @@ pub fn cmd_run_web(args: &[String]) -> Result<(), String> {
         muted,
         render_scale_percent,
         high_perf_gpu,
-        watch_other_audio && !muted,
+        crate::sound_rules::SoundRules::start(&saved_settings, !synthetic && !muted),
         max_seconds,
         &stop,
         audio_owner,
@@ -567,7 +566,7 @@ fn run_web_event_loop(
     muted: bool,
     render_scale_percent: u8,
     high_perf_gpu: bool,
-    watch_other_audio: bool,
+    mut sound_rules: crate::sound_rules::SoundRules,
     max_seconds: Option<u64>,
     stop: &Arc<AtomicBool>,
     mut audio_owner: AudioOwner,
@@ -587,10 +586,14 @@ fn run_web_event_loop(
     let mut audio_capture = audio_enabled.then(WasapiLoopbackCapture::start);
     let media_enabled = project.is_none_or(|p| p.general.supportsmultimedia);
     let mut smtc_monitor = media_enabled.then(SmtcMediaMonitor::start);
-    let mut other_audio_mon = watch_other_audio.then(crate::start_other_audio_monitor);
     let mut media_rev = 0u64;
     let mut timeline_rev = 0u64;
     let mut sent_silent_audio = true;
+    // GTK receives Plasma hover directly on the web window's own connection.
+    #[cfg(target_os = "linux")]
+    let sample_cursor = host.embed_target().private_display.is_none();
+    #[cfg(windows)]
+    let sample_cursor = true;
     let mut last_cursor_sent: Option<(String, i32, i32, u8)> = None;
     let mut prev_lbutton_down = false;
     let mut active_drag_monitor: Option<String> = None;
@@ -674,10 +677,7 @@ fn run_web_event_loop(
                 }
             }
 
-            let other_audio_active = other_audio_mon
-                .as_ref()
-                .is_some_and(OtherAudioMonitor::is_other_app_playing);
-            let eff_muted = muted || ev.app_rule_mute || other_audio_active;
+            let eff_muted = muted || ev.app_rule_mute || sound_rules.silenced(ev.window_mute);
             let audible = audio_owner.update(
                 host.windows(),
                 |name| views.contains_key(name),
@@ -754,7 +754,8 @@ fn run_web_event_loop(
         let wheel = host.take_raw_wheel();
         #[cfg(windows)]
         let mut over_desktop = false;
-        if let Some(cursor) = host.sample_cursor_now()
+        if sample_cursor
+            && let Some(cursor) = host.sample_cursor_now()
             && let Some(view) = views.get(&cursor.monitor_device)
             && !view.is_paused()
         {
@@ -885,9 +886,7 @@ fn run_web_event_loop(
             }
         }
     }
-    if let Some(ref mut mon) = other_audio_mon {
-        mon.stop();
-    }
+    sound_rules.stop();
     if let Some(ref mut smtc) = smtc_monitor {
         smtc.stop();
     }

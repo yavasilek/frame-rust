@@ -441,6 +441,15 @@ fn execute_transport(
         MediaTransportCommand::Previous => session.TrySkipPreviousAsync().ok(),
         MediaTransportCommand::PlayPause => session.TryTogglePlayPauseAsync().ok(),
         MediaTransportCommand::Next => session.TrySkipNextAsync().ok(),
+        MediaTransportCommand::SetRepeat(enabled) => {
+            let mode = if enabled {
+                windows::Media::MediaPlaybackAutoRepeatMode::Track
+            } else {
+                windows::Media::MediaPlaybackAutoRepeatMode::None
+            };
+            session.TryChangeAutoRepeatModeAsync(mode).ok()
+        }
+        MediaTransportCommand::SeekToStart => session.TryChangePlaybackPositionAsync(0).ok(),
     };
     if let Some(op) = op {
         let _ = await_async_op(op, SMTC_THUMB_TIMEOUT, stop_flag);

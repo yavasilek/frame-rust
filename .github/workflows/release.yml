@@ -130,7 +130,7 @@ jobs:
             Сборка без Authenticode-подписи; SHA-256 приложен.
             Оригинал: https://github.com/aliumutidiz/frame-rust (GPL-3.0-only).
           # 3.2.0 is checked by hand before it is offered to the in-app updater.
-          prerelease: false
+          prerelease: ${{ env.RELEASE_TAG == 'v3.6.0' }}
 
   build-linux-release:
     name: Build Linux .deb
@@ -185,7 +185,7 @@ jobs:
             dist/*.deb
             dist/SHA256SUMS-linux.txt
           fail_on_unmatched_files: true
-          prerelease: false
+          prerelease: ${{ env.RELEASE_TAG == 'v3.6.0' }}
 
   build-arch-release:
     name: Build Arch Linux package
@@ -230,4 +230,4 @@ jobs:
             dist/frame-rust-git-*.pkg.tar.zst
             dist/SHA256SUMS-arch.txt
           fail_on_unmatched_files: true
-          prerelease: false
+          prerelease: ${{ env.RELEASE_TAG == 'v3.6.0' }}
