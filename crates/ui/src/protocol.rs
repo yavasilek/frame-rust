@@ -101,17 +101,29 @@ const WIDGETS_CSS: &str = include_str!("../assets/widgets.css");
 /// Embedded Simplified Chinese translation catalog (served only when `zh-CN` is selected).
 pub const ZH_CN_JSON: &str = include_str!("../assets/i18n/zh-CN.json");
 
+/// Embedded Taiwan Traditional Chinese catalog (served only when zh-TW is selected).
+pub const ZH_TW_JSON: &str = include_str!("../assets/i18n/zh-TW.json");
+
 /// Embedded Turkish translation catalog (served only when `tr` is selected).
 pub const TR_JSON: &str = include_str!("../assets/i18n/tr.json");
 
 /// Embedded Spanish translation catalog (served only when `es` is selected).
 pub const ES_JSON: &str = include_str!("../assets/i18n/es.json");
 
+/// Embedded Brazilian Portuguese translation catalog (served only for `pt-BR`).
+pub const PT_BR_JSON: &str = include_str!("../assets/i18n/pt-BR.json");
+
+/// Embedded Vietnamese translation catalog (served only for `vi`).
+pub const VI_JSON: &str = include_str!("../assets/i18n/vi.json");
+
 /// Embedded Arabic translation catalog (served only when `ar` is selected).
 pub const AR_JSON: &str = include_str!("../assets/i18n/ar.json");
 
 /// Embedded Persian translation catalog (served only when `fa` is selected).
 pub const FA_JSON: &str = include_str!("../assets/i18n/fa.json");
+
+/// Embedded French translation catalog (served only when `fr` is selected).
+pub const FR_JSON: &str = include_str!("../assets/i18n/fr.json");
 
 /// Embedded Russian translation catalog (served only when `ru` is selected).
 pub const RU_JSON: &str = include_str!("../assets/i18n/ru.json");
@@ -207,17 +219,33 @@ pub fn serve_ui_request(
             "application/json; charset=utf-8",
             ZH_CN_JSON,
         ),
+        "i18n/zh-TW.json" if language == "zh-TW" => text_response(
+            StatusCode::OK,
+            "application/json; charset=utf-8",
+            ZH_TW_JSON,
+        ),
         "i18n/tr.json" if language == "tr" => {
             text_response(StatusCode::OK, "application/json; charset=utf-8", TR_JSON)
         }
         "i18n/es.json" if language == "es" => {
             text_response(StatusCode::OK, "application/json; charset=utf-8", ES_JSON)
         }
+        "i18n/pt-BR.json" if language == "pt-BR" => text_response(
+            StatusCode::OK,
+            "application/json; charset=utf-8",
+            PT_BR_JSON,
+        ),
         "i18n/ar.json" if language == "ar" => {
             text_response(StatusCode::OK, "application/json; charset=utf-8", AR_JSON)
         }
+        "i18n/vi.json" if language == "vi" => {
+            text_response(StatusCode::OK, "application/json; charset=utf-8", VI_JSON)
+        }
         "i18n/fa.json" if language == "fa" => {
             text_response(StatusCode::OK, "application/json; charset=utf-8", FA_JSON)
+        }
+        "i18n/fr.json" if language == "fr" => {
+            text_response(StatusCode::OK, "application/json; charset=utf-8", FR_JSON)
         }
         "i18n/ru.json" if language == "ru" => {
             text_response(StatusCode::OK, "application/json; charset=utf-8", RU_JSON)
@@ -1609,6 +1637,24 @@ mod tests {
             Some("退出")
         );
 
+        let zh_tw_req = Request::builder()
+            .uri("https://frameui.localhost/i18n/zh-TW.json")
+            .body(Vec::new())
+            .unwrap();
+        assert_eq!(
+            serve_ui_request(&registry, "zh-CN", &zh_tw_req).status(),
+            StatusCode::NOT_FOUND
+        );
+        let zh_tw_resp = serve_ui_request(&registry, "zh-TW", &zh_tw_req);
+        assert_eq!(zh_tw_resp.status(), StatusCode::OK);
+        let zh_tw_value: serde_json::Value = serde_json::from_slice(zh_tw_resp.body()).unwrap();
+        assert_eq!(
+            zh_tw_value
+                .get("tray.exit")
+                .and_then(serde_json::Value::as_str),
+            Some("結束")
+        );
+
         let tr_req = Request::builder()
             .uri("https://frameui.localhost/i18n/tr.json")
             .body(Vec::new())
@@ -1653,6 +1699,30 @@ mod tests {
             Some("Выход")
         );
 
+        let fr_req = Request::builder()
+            .uri("https://frameui.localhost/i18n/fr.json")
+            .body(Vec::new())
+            .unwrap();
+        for language in ["en", "es", "tr"] {
+            assert_eq!(
+                serve_ui_request(&registry, language, &fr_req).status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+        let fr_resp = serve_ui_request(&registry, "fr", &fr_req);
+        assert_eq!(fr_resp.status(), StatusCode::OK);
+        assert_eq!(
+            fr_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/json; charset=utf-8"
+        );
+        let fr_value: serde_json::Value = serde_json::from_slice(fr_resp.body()).unwrap();
+        assert_eq!(
+            fr_value
+                .get("tray.exit")
+                .and_then(serde_json::Value::as_str),
+            Some("Quitter")
+        );
+
         let es_req = Request::builder()
             .uri("https://frameui.localhost/i18n/es.json")
             .body(Vec::new())
@@ -1675,6 +1745,28 @@ mod tests {
                 .get("tray.exit")
                 .and_then(serde_json::Value::as_str),
             Some("Salir")
+        );
+
+        let pt_req = Request::builder()
+            .uri("https://frameui.localhost/i18n/pt-BR.json")
+            .body(Vec::new())
+            .unwrap();
+        assert_eq!(
+            serve_ui_request(&registry, "en", &pt_req).status(),
+            StatusCode::NOT_FOUND
+        );
+        let pt_resp = serve_ui_request(&registry, "pt-BR", &pt_req);
+        assert_eq!(pt_resp.status(), StatusCode::OK);
+        assert_eq!(
+            pt_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/json; charset=utf-8"
+        );
+        let pt_value: serde_json::Value = serde_json::from_slice(pt_resp.body()).unwrap();
+        assert_eq!(
+            pt_value
+                .get("tray.exit")
+                .and_then(serde_json::Value::as_str),
+            Some("Sair")
         );
 
         let fa_req = Request::builder()

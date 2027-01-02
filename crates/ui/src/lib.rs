@@ -25,14 +25,25 @@ pub mod instance;
 pub mod ipc;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(any(windows, target_os = "linux"))]
+mod measure;
+mod paste;
 pub mod protocol;
+/// Recent wallpapers of the tray menu.
+mod recents;
+#[cfg(any(windows, target_os = "linux"))]
+mod shuffle;
 pub mod sources;
 #[cfg(any(windows, target_os = "linux"))]
 #[cfg_attr(target_os = "linux", path = "linux/static_wallpaper.rs")]
 pub mod static_wallpaper;
+/// Which wallpapers are favorites on Steam.
+pub mod steam_favorites;
 #[cfg(any(windows, target_os = "linux"))]
 #[cfg(any(windows, target_os = "linux"))]
 pub mod supervisor;
+#[cfg(windows)]
+mod tray_panel;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod trial;
 #[cfg(windows)]

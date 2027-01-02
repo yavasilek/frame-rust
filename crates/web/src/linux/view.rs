@@ -27,7 +27,7 @@ use crate::host::{WebIpcMessage, WebWallpaperConfig};
 use crate::shim::{
     MediaPlaybackState, MediaPropertiesEvent, MediaThumbnailEvent, MediaTimelineEvent,
     build_apply_general_properties_js, build_apply_user_properties_js, build_audio_dispatch_js,
-    build_directory_files_js, build_media_properties_js, build_media_thumbnail_js,
+    build_directory_files_js, build_lively_js, build_media_properties_js, build_media_thumbnail_js,
     build_preload_shim_js_with_options, build_resolve_random_file_js, build_set_paused_js,
     project_properties_to_js_map,
 };
@@ -437,6 +437,7 @@ pub struct WebWallpaperView {
     _seed: webkit2gtk::WebView,
     _assets: Arc<AssetServer>,
     window: gtk::Window,
+    layer_shell: bool,
     freezer: Freezer,
     native_pointer_input: bool,
     native_pointer_down: Rc<Cell<bool>>,
@@ -483,6 +484,28 @@ fn watch_plasma_hover(widget: &webkit2gtk::WebView, origin: &str) {
     };
     widget.connect_enter_notify_event(forward(true));
     widget.connect_leave_notify_event(forward(false));
+}
+
+// Keep the wallpaper identity (including Plasma's fade hint) on the Wayland
+// surface without changing the process name used by the Flatpak portal.
+fn set_wallpaper_app_id(window: &gtk::Window) {
+    #[link(name = "gdk-3")]
+    unsafe extern "C" {
+        fn gdk_wayland_window_set_application_id(
+            window: *mut gtk::gdk::ffi::GdkWindow,
+            application_id: *const std::ffi::c_char,
+        );
+    }
+
+    let id = std::env::var("FRAME_PLASMA_APP_ID").unwrap_or_else(|_| super::APP_ID.to_owned());
+    let id = gtk::glib::GString::from(id);
+    window.connect_realize(move |widget| {
+        if let Some(surface) = widget.window() {
+            // SAFETY: init_gtk restricts GDK to Wayland. The realised toplevel
+            // and NUL-terminated ID are live for the duration of this call.
+            unsafe { gdk_wayland_window_set_application_id(surface.as_ptr(), id.as_ptr()) };
+        }
+    });
 }
 
 // Keep all monitor windows on one Wayland connection so pointer leave and enter
@@ -555,6 +578,9 @@ impl WebWallpaperView {
             f32::from(config.render_scale_percent.clamp(50, 100)) / 100.0,
             !config.high_perf_gpu,
         );
+        if let Some(page) = config.project.as_ref().and_then(|p| p.lively.as_ref()) {
+            shim_js.push_str(&build_lively_js(page));
+        }
         let plasma = target.private_display.is_some();
         if plasma {
             // Register before the shim starts counting wallpaper mouse listeners.
@@ -570,6 +596,9 @@ impl WebWallpaperView {
 
         let dpi_scale = config.dpi_scale.max(0.5);
         let window = gtk::Window::new(gtk::WindowType::Toplevel);
+        if std::env::var_os("FLATPAK_ID").is_some() {
+            set_wallpaper_app_id(&window);
+        }
         window.set_title(&format!("frame-rust-wallpaper@{}", target.connector));
         window.set_decorated(false);
         window.set_accept_focus(false);
@@ -691,6 +720,7 @@ impl WebWallpaperView {
             _seed: seed,
             _assets: assets,
             window,
+            layer_shell: target.layer_shell,
             freezer,
             native_pointer_input,
             native_pointer_down,
@@ -1021,6 +1051,9 @@ impl Drop for WebWallpaperView {
     fn drop(&mut self) {
         let view = self.webview.webview();
         view.stop_loading();
+        if self.layer_shell {
+            layer::hide(&self.window);
+        }
         // SAFETY: `self.window` is owned by this view and never used after this point; the web
         // view it contains is kept alive by `self.webview`'s own reference.
         unsafe { self.window.destroy() };

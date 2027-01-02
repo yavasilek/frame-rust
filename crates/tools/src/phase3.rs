@@ -148,6 +148,7 @@ pub fn cmd_run_web(args: &[String]) -> Result<(), String> {
     for win in host.windows() {
         let cfg = WebWallpaperConfig {
             root_dir: root_dir.clone(),
+            preset_dir: preset_dir.clone(),
             entry_file: entry_file.clone(),
             width: win.monitor().bounds.width(),
             height: win.monitor().bounds.height(),
@@ -218,6 +219,7 @@ pub fn cmd_run_web(args: &[String]) -> Result<(), String> {
         &mut host,
         &mut views,
         &root_dir,
+        preset_dir.as_deref(),
         &entry_file,
         project.as_ref(),
         target_fps,
@@ -231,6 +233,7 @@ pub fn cmd_run_web(args: &[String]) -> Result<(), String> {
         &stop,
         audio_owner,
         crate::own_music::OwnMusic::start(flag_args, muted),
+        crate::live_sound::LiveSound::start(flag_args),
         transition,
     )?;
 
@@ -329,6 +332,7 @@ body { margin: 0; background: #101828; color: #e2e8f0; font-family: sans-serif; 
         win,
         WebWallpaperConfig {
             root_dir,
+            preset_dir: None,
             entry_file,
             width: win.monitor().bounds.width(),
             height: win.monitor().bounds.height(),
@@ -445,7 +449,11 @@ fn build_view(
     cfg: WebWallpaperConfig,
     _interactive: bool,
 ) -> frame_web::error::Result<WebWallpaperView> {
-    WebWallpaperView::build_for_window(win, cfg)
+    let view = WebWallpaperView::build_for_window(win, cfg)?;
+    if let Some(browser) = view.browser_process() {
+        frame_audio::set_own_browser(browser);
+    }
+    Ok(view)
 }
 
 /// Creates the web view for the monitor of `win`: a window of its own, since a Wayland surface
@@ -558,12 +566,13 @@ fn run_web_event_loop(
     host: &mut DesktopHost,
     views: &mut HashMap<String, WebWallpaperView>,
     root_dir: &Path,
+    preset_dir: Option<&Path>,
     entry_file: &str,
     project: Option<&frame_scene::WallpaperProject>,
     target_fps: u32,
     devtools: bool,
     interactive: bool,
-    muted: bool,
+    mut muted: bool,
     render_scale_percent: u8,
     high_perf_gpu: bool,
     mut sound_rules: crate::sound_rules::SoundRules,
@@ -571,6 +580,7 @@ fn run_web_event_loop(
     stop: &Arc<AtomicBool>,
     mut audio_owner: AudioOwner,
     mut own_music: Option<crate::own_music::OwnMusic>,
+    live_sound: crate::live_sound::LiveSound,
     mut transition: crate::transition::Transition,
 ) -> Result<(), String> {
     let start = Instant::now();
@@ -582,7 +592,11 @@ fn run_web_event_loop(
     let ipc_hz = target_fps.clamp(1, 30);
     let tick_interval = Duration::from_secs_f64(1.0 / f64::from(ipc_hz));
     let mut next_tick = Instant::now();
-    let audio_enabled = project.is_none_or(|p| p.general.supportsaudioprocessing);
+    let hears_sound =
+        !frame_scene::AppSettings::load_or_default(&frame_scene::AppSettings::default_path())
+            .unwrap_or_default()
+            .sound_reaction_off;
+    let audio_enabled = hears_sound && project.is_none_or(|p| p.general.supportsaudioprocessing);
     let mut audio_capture = audio_enabled.then(WasapiLoopbackCapture::start);
     let media_enabled = project.is_none_or(|p| p.general.supportsmultimedia);
     let mut smtc_monitor = media_enabled.then(SmtcMediaMonitor::start);
@@ -596,7 +610,10 @@ fn run_web_event_loop(
     let sample_cursor = true;
     let mut last_cursor_sent: Option<(String, i32, i32, u8)> = None;
     let mut prev_lbutton_down = false;
-    let mut active_drag_monitor: Option<String> = None;
+    // The monitor a press went to, and where on it the pointer was last.
+    let mut active_drag_monitor: Option<(String, (i32, i32))> = None;
+    #[cfg(windows)]
+    let mut icon_hit = frame_desktop_host::icon_hit::IconHitTest::default();
     let mut was_all_paused = false;
     let mut did_post_load_trim = false;
 
@@ -648,6 +665,7 @@ fn run_web_event_loop(
                     {
                         let cfg = WebWallpaperConfig {
                             root_dir: root_dir.to_path_buf(),
+                            preset_dir: preset_dir.map(Path::to_path_buf),
                             entry_file: entry_file.to_string(),
                             width: added.bounds.width(),
                             height: added.bounds.height(),
@@ -677,6 +695,13 @@ fn run_web_event_loop(
                 }
             }
 
+            // Pages have no volume, only the added music does.
+            if let Some(sound) = live_sound.take() {
+                muted = sound.muted;
+                if let Some(music) = own_music.as_mut() {
+                    music.set_volume(sound.factor());
+                }
+            }
             let eff_muted = muted || ev.app_rule_mute || sound_rules.silenced(ev.window_mute);
             let audible = audio_owner.update(
                 host.windows(),
@@ -698,7 +723,10 @@ fn run_web_event_loop(
 
             // Lazily start WASAPI loopback / SMTC even if `project.json` omitted
             // `supportsaudioprocessing` / `supportsmultimedia` as soon as the page registers a listener.
-            if audio_capture.is_none() && views.values().any(WebWallpaperView::wants_audio) {
+            if hears_sound
+                && audio_capture.is_none()
+                && views.values().any(WebWallpaperView::wants_audio)
+            {
                 audio_capture = Some(WasapiLoopbackCapture::start());
                 sent_silent_audio = false;
             }
@@ -769,15 +797,19 @@ fn run_web_event_loop(
             let pressed_down = cursor.over_desktop
                 && ((lbutton_down && !prev_lbutton_down)
                     || (!prev_lbutton_down && lbutton_pressed));
+            // A press on a desktop icon is Explorer's: the page would take the mouse from it, and
+            // the file could not be dragged (#320).
+            #[cfg(windows)]
+            let pressed_down =
+                pressed_down && !icon_hit.is_icon(cursor.screen_xy.0, cursor.screen_xy.1);
             let quick_tap = pressed_down && !lbutton_down;
-            let released_up = !lbutton_down && prev_lbutton_down;
 
             if pressed_down {
                 // Ensure Chromium's hover target is updated at the exact click coordinate before
                 // dispatching `mousePressed` (required by WebGL raycast/drag canvases like Elastic Man).
                 let _ =
                     view.forward_mouse_move_with_buttons(cursor.local_px.0, cursor.local_px.1, 0);
-                active_drag_monitor = Some(cursor.monitor_device.clone());
+                active_drag_monitor = Some((cursor.monitor_device.clone(), cursor.local_px));
                 let _ = view.forward_mouse_button(cursor.local_px.0, cursor.local_px.1, true);
                 repin_behind_icons = true;
                 if quick_tap {
@@ -786,7 +818,14 @@ fn run_web_event_loop(
                 }
             }
 
-            let buttons = u8::from(active_drag_monitor.is_some() && lbutton_down);
+            let dragged_here = match active_drag_monitor.as_mut() {
+                Some((monitor, at)) if *monitor == cursor.monitor_device => {
+                    *at = cursor.local_px;
+                    true
+                }
+                _ => false,
+            };
+            let buttons = u8::from(dragged_here && lbutton_down);
             let unchanged = last_cursor_sent.as_ref().is_some_and(|(m, x, y, b)| {
                 *x == cursor.local_px.0
                     && *y == cursor.local_px.1
@@ -801,6 +840,10 @@ fn run_web_event_loop(
                 );
                 if let Some((m, x, y, b)) = last_cursor_sent.as_mut() {
                     if m != &cursor.monitor_device {
+                        #[cfg(windows)]
+                        if let Some(left) = views.get(m) {
+                            left.forward_mouse_leave();
+                        }
                         m.clone_from(&cursor.monitor_device);
                     }
                     *x = cursor.local_px.0;
@@ -815,21 +858,15 @@ fn run_web_event_loop(
                     ));
                 }
             }
-
-            if released_up
-                && let Some(drag_mon) = active_drag_monitor.take()
-                && let Some(drag_view) = views.get(&drag_mon)
-                && !drag_view.is_paused()
-            {
-                let _ = drag_view.forward_mouse_button(cursor.local_px.0, cursor.local_px.1, false);
-            }
-            prev_lbutton_down = lbutton_down;
-        } else {
-            if !lbutton_down {
-                active_drag_monitor = None;
-            }
-            prev_lbutton_down = lbutton_down;
         }
+        // The page that got the press gets the release too, wherever the pointer is by now.
+        if !lbutton_down
+            && let Some((monitor, (x, y))) = active_drag_monitor.take()
+            && let Some(view) = views.get(&monitor)
+        {
+            let _ = view.forward_mouse_button(x, y, false);
+        }
+        prev_lbutton_down = lbutton_down;
         // The wheel is listened for only while the pointer is over the wallpaper.
         #[cfg(windows)]
         host.capture_wheel(over_desktop);

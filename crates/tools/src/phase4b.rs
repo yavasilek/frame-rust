@@ -23,6 +23,8 @@ use frame_audio::{
 };
 #[cfg(any(windows, target_os = "linux"))]
 use frame_audio::{MediaSourceFilter, SceneSoundPlayer, SmtcMediaMonitor, WasapiLoopbackCapture};
+#[cfg(windows)]
+use frame_desktop_host::PauseReason;
 #[cfg(any(windows, target_os = "linux"))]
 use frame_desktop_host::{
     DesktopHost, DesktopHostConfig, FullscreenPauseScope, PausePolicy, SurfaceCompositionHint,
@@ -197,6 +199,7 @@ pub(crate) fn cmd_render_scene(args: &[String]) -> Result<(), String> {
     let demo_pointer_move = has_flag(args, "--demo-pointer-move");
     let skip_text = has_flag(args, "--skip-text");
     let use_saved_props = has_flag(args, "--use-saved-props");
+    let script_storage = parse_str_flag(args, "--script-storage").map(PathBuf::from);
 
     let cfg = GpuContextConfig {
         #[cfg(windows)]
@@ -224,10 +227,16 @@ pub(crate) fn cmd_render_scene(args: &[String]) -> Result<(), String> {
             assets = assets.with_user_property_overrides(preset_ov);
         }
     }
+    if let Some(file) = script_storage {
+        assets = assets.with_script_storage(file);
+    }
     let mut quality = SceneQualityConfig {
         skip_text,
         ..SceneQualityConfig::default()
     };
+    if let Some(language) = parse_str_flag(args, "--language") {
+        assets = assets.with_language(language);
+    }
     if use_saved_props {
         let saved_settings =
             frame_scene::AppSettings::load_or_default(&frame_scene::AppSettings::default_path())
@@ -456,6 +465,10 @@ pub(crate) fn cmd_compare(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// How long a scene that the user paused keeps everything, to go on without a delay.
+#[cfg(any(windows, target_os = "linux"))]
+const FREE_AFTER_PAUSE_BY_HAND: Duration = Duration::from_secs(10);
+
 /// How often a paused wallpaper looks whether it can be seen again. Only measured on Windows, where
 /// 100 ms costs 0.5% of one core.
 #[cfg(any(windows, target_os = "linux"))]
@@ -474,11 +487,11 @@ fn take_adapter() -> Option<ChosenAdapter> {
 }
 
 #[cfg(any(windows, target_os = "linux"))]
-struct SceneRenderBundle {
+pub(crate) struct SceneRenderBundle {
     // Field declaration order matters: drop surfaces & renderer before gpu!
-    surfaces: HashMap<String, SceneMonitorSurface>,
-    renderer: SceneRenderer,
-    gpu: GpuContext,
+    pub(crate) surfaces: HashMap<String, SceneMonitorSurface>,
+    pub(crate) renderer: SceneRenderer,
+    pub(crate) gpu: GpuContext,
 }
 
 #[cfg(any(windows, target_os = "linux"))]
@@ -490,8 +503,32 @@ impl SceneRenderBundle {
         we_assets: Option<&Path>,
         preset_dir: Option<&Path>,
     ) -> Result<Self, String> {
-        let build =
-            |chosen| Self::build_on(chosen, host, gpu_cfg, scene_path, we_assets, preset_dir);
+        let settings =
+            frame_scene::AppSettings::load_or_default(&frame_scene::AppSettings::default_path())
+                .ok();
+        Self::build_with_settings(
+            host,
+            gpu_cfg,
+            scene_path,
+            we_assets,
+            preset_dir,
+            settings.as_ref(),
+        )
+    }
+
+    pub(crate) fn build_with_settings(
+        host: &DesktopHost,
+        gpu_cfg: GpuContextConfig,
+        scene_path: &Path,
+        we_assets: Option<&Path>,
+        preset_dir: Option<&Path>,
+        settings: Option<&frame_scene::AppSettings>,
+    ) -> Result<Self, String> {
+        let build = |chosen| {
+            Self::build_on(
+                chosen, host, gpu_cfg, scene_path, we_assets, preset_dir, settings,
+            )
+        };
         // An adapter that is of no use any more is let go here and chosen again.
         let bundle = match take_adapter().map(|chosen| build(Some(chosen))) {
             Some(Ok(bundle)) => bundle,
@@ -510,6 +547,7 @@ impl SceneRenderBundle {
         scene_path: &Path,
         we_assets: Option<&Path>,
         preset_dir: Option<&Path>,
+        settings: Option<&frame_scene::AppSettings>,
     ) -> Result<Self, String> {
         let started = Instant::now();
         let instance = chosen.as_ref().map_or_else(
@@ -596,6 +634,10 @@ impl SceneRenderBundle {
                 .map_err(|e| e.to_string())?;
         let mut assets =
             SceneAssetSource::open(scene_path, we_assets).map_err(|e| e.to_string())?;
+        let storage = preset_dir.unwrap_or(scene_path);
+        if let Some(file) = frame_scene::wallpaper_cache::script_storage_file(storage) {
+            assets = assets.with_script_storage(file);
+        }
         let mut quality = SceneQualityConfig::default();
         let mut merged_overrides = std::collections::BTreeMap::new();
         if let Some(pdir) = preset_dir
@@ -603,10 +645,9 @@ impl SceneRenderBundle {
         {
             merged_overrides.extend(pproj.preset_overrides());
         }
-        if let Ok(settings) =
-            frame_scene::AppSettings::load_or_default(&frame_scene::AppSettings::default_path())
-        {
-            quality = SceneQualityConfig::from_settings(&settings);
+        if let Some(settings) = settings {
+            quality = SceneQualityConfig::from_settings(settings);
+            assets = assets.with_language(&settings.language);
             let disp = settings.display_override_for_path(preset_dir.unwrap_or(scene_path));
             quality.alignment = SceneAlignment::parse(&disp.alignment);
             quality.position = [disp.position_x, disp.position_y];
@@ -954,13 +995,12 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
     );
     println!("Press Ctrl-C to exit cleanly.");
 
-    let mut audio_capture = bundle
-        .renderer
-        .uses_audio()
+    let mut audio_capture = (bundle.renderer.uses_audio() && !saved_settings.sound_reaction_off)
         .then(WasapiLoopbackCapture::start);
     let mut smtc_monitor = bundle.renderer.uses_media().then(start_media_monitor);
     let mut media_rev = 0u64;
-    let master_vol = (volume_pct as f32 / 100.0).clamp(0.0, 1.0);
+    let mut master_vol = (volume_pct as f32 / 100.0).clamp(0.0, 1.0);
+    let live_sound = crate::live_sound::LiveSound::start(args);
     // Added music plays instead of the scene's own sounds, at the wallpaper's volume.
     let own_music = crate::own_music::music_layer(args).map(|mut layer| {
         layer.volume = 1.0;
@@ -1053,9 +1093,15 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                 break 'run_loop;
             }
 
+            if let Some(sound) = live_sound.take() {
+                muted = sound.muted;
+                master_vol = sound.factor();
+            }
             if let Some(ref mut t) = tray {
                 for cmd in t.poll_commands() {
                     match cmd {
+                        #[cfg(target_os = "linux")]
+                        TrayCommand::PreviousWallpaper | TrayCommand::OpenRecent(_) => {}
                         TrayCommand::OpenUi
                         | TrayCommand::NextWallpaper
                         | TrayCommand::NextPlaylist => {}
@@ -1240,13 +1286,25 @@ pub(crate) fn cmd_run_scene(args: &[String]) -> Result<(), String> {
                 }
                 // "Stop (free memory)" mode (#27): after 2s of continuous pause, drop the entire
                 // GPU bundle (surfaces, textures, render targets, wgpu device) to free 100% of VRAM.
-                if free_vram_on_pause
-                    && bundle_opt.is_some()
-                    && since.elapsed() >= Duration::from_secs(2)
+                //
+                // A pause by the user can last for hours, so it frees them too, a little later:
+                // the last frame stays, and a short pause ends at once.
+                #[cfg(windows)]
+                let by_hand = last_frames.supported
+                    && ev
+                        .pause_states
+                        .values()
+                        .all(|reason| *reason == PauseReason::Manual);
+                #[cfg(not(windows))]
+                let by_hand = false;
+                let free_after = match (free_vram_on_pause, by_hand) {
+                    (true, _) => Some(Duration::from_secs(2)),
+                    (false, true) => Some(FREE_AFTER_PAUSE_BY_HAND),
+                    (false, false) => None,
+                };
+                if free_after.is_some_and(|after| since.elapsed() >= after) && bundle_opt.is_some()
                 {
-                    println!(
-                        "Free-memory pause mode: unloading scene GPU resources after 2s pause..."
-                    );
+                    println!("Free-memory pause mode: unloading scene GPU resources...");
                     #[cfg(windows)]
                     if let Some(ref b) = bundle_opt {
                         last_frames.keep(&host, b, sim_time_sec);

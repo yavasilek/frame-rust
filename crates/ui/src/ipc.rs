@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use frame_desktop_host::MonitorInfo;
 use frame_scene::{
     AppRule, AppSettings, ComboOption, LibraryScanResult, MonitorPlaylistConfig,
-    MusicWallpaperConfig, NamedPlaylist, ProjectProperty, WallpaperLibraryEntry, WallpaperType,
-    is_inside_relative, normalize_wallpaper_key,
+    MusicWallpaperConfig, NamedPlaylist, ProjectProperty, WallpaperLibraryEntry, WallpaperSource,
+    WallpaperType, is_inside_relative, normalize_wallpaper_key,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -113,13 +113,15 @@ pub enum UiRequest {
     WidgetsOpenFolder,
     /// Persist and apply the selected UI language immediately.
     SetLanguage {
-        /// Language code (`"en"`, `"zh-CN"`, `"tr"`, `"es"`, `"ar"`, `"fa"`, or `"ru"`).
+        /// Language code (`"en"`, `"zh-CN"`, `"zh-TW"`, `"tr"`, `"es"`, `"ar"`, `"fa"`, `"fr"`, or `"ru"`).
         language: String,
     },
     /// Re-scan Steam Workshop, WE default presets, and custom directories.
     RefreshLibrary,
     /// Open the system's display settings, where monitors are arranged.
     OpenDisplaySettings,
+    /// The Windows page with the accent color, which can follow the desktop picture (#410).
+    OpenColorSettings,
     /// The setup notice's **Enable** button (GNOME Shell extension).
     #[cfg(target_os = "linux")]
     EnableGnomeExtension,
@@ -189,6 +191,9 @@ pub enum UiRequest {
         path: String,
         /// Framing mode (`"cover"`, `"contain"`, `"stretch"`, `"center"`).
         alignment: String,
+        /// Other wallpapers that were picked together with it and take the same alignment.
+        #[serde(default)]
+        also_align: Vec<String>,
         /// Playback / animation speed multiplier (`0.25..=2.0`).
         playback_speed: f32,
         /// Color saturation multiplier (`0.0..=2.0`, default `1.0`).
@@ -260,6 +265,27 @@ pub enum UiRequest {
         #[serde(default)]
         change_on_start: Option<bool>,
     },
+    /// Show the first wallpaper of a playlist or folder now, and go on through it.
+    #[serde(rename_all = "camelCase")]
+    PlayPlaylist {
+        /// `None` for the whole library, or the favorites.
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        favorites: bool,
+        /// Device name of one display, `None` for all of them.
+        #[serde(default)]
+        monitor: Option<String>,
+        /// Minutes between wallpapers (`0` = only by hand).
+        interval_minutes: u32,
+    },
+    /// The Widgets tab was pointed out or opened: never point it out again.
+    WidgetsTabSeen,
+    /// Change which playlist plays from when in the day.
+    SaveDayPlaylists {
+        enabled: bool,
+        times: Vec<frame_scene::PlaylistTime>,
+    },
     /// Change how long one wallpaper may stay on an OLED display.
     #[serde(rename_all = "camelCase")]
     SaveOledCare {
@@ -313,12 +339,39 @@ pub enum UiRequest {
     },
     /// Restore all user-hidden library wallpapers (#77).
     RestoreHiddenWallpapers,
+    /// Leave the wallpapers that come with Wallpaper Engine out of the library, or show them again.
+    HideWePresets {
+        /// Whether they are left out.
+        hide: bool,
+    },
+    /// Find out which wallpapers have sound of their own, for the library's filter.
+    FindSound {
+        /// Wallpaper folders and files.
+        paths: Vec<String>,
+    },
+    /// Find out how large wallpapers are, in pixels and on disk, for the library's filter and sort.
+    Measure {
+        /// Wallpaper folders and files.
+        paths: Vec<String>,
+    },
     /// Add the folders and screen playlists of Wallpaper Engine to the library (#224).
     ImportWallpaperEngine,
+    /// Add the favorites of a Steam profile to the ones here.
+    ImportSteamFavorites {
+        /// Link of the profile.
+        profile: String,
+    },
     /// Import one or more files or folders dropped onto the `frame-ui` window via Drag & Drop.
     ImportDroppedPaths {
         /// Absolute Windows paths dropped by the user.
         paths: Vec<String>,
+    },
+    /// Add a picture pasted from the clipboard to the library.
+    ImportPastedImage {
+        /// The picture file, base64.
+        data: String,
+        /// Title to show in the library.
+        title: String,
     },
     /// Update global `AppSettings` and reload active wallpaper if needed.
     SaveSettings {
@@ -407,6 +460,12 @@ pub enum UiRequest {
         /// Hide the desktop icons after this many idle minutes (`0` = never).
         #[serde(default)]
         hide_desktop_icons_minutes: Option<u32>,
+        #[serde(default)]
+        hide_taskbar_when_idle: Option<bool>,
+        #[serde(default)]
+        parallax_off: Option<bool>,
+        #[serde(default)]
+        sound_reaction_off: Option<bool>,
         /// Start `frame-ui --minimized` automatically when signing into Windows.
         start_with_windows: Option<bool>,
         /// Let web wallpapers redirect to `https://` websites (Linux only; absent elsewhere).
@@ -429,7 +488,7 @@ pub enum UiRequest {
         playlist_favorites_only: Option<bool>,
         /// Shuffle playlist rotation order.
         playlist_shuffle: Option<bool>,
-        /// UI language code (`"en"`, `"zh-CN"`, `"tr"`, `"es"`, `"ar"`, `"fa"`, or `"ru"`).
+        /// UI language code (`"en"`, `"zh-CN"`, `"zh-TW"`, `"tr"`, `"es"`, `"ar"`, `"fa"`, `"fr"`, or `"ru"`).
         #[serde(default)]
         language: Option<String>,
         /// Optional manual WE `assets/` path override.
@@ -437,6 +496,12 @@ pub enum UiRequest {
         /// Proxy YouTube is reached through, empty for none.
         #[serde(default)]
         youtube_proxy: Option<String>,
+        /// Link of the Steam profile to import favorites from, empty for none.
+        #[serde(default)]
+        steam_profile: Option<String>,
+        /// Alignment of pictures and videos that have none of their own.
+        #[serde(default)]
+        default_alignment: Option<String>,
         /// Extra custom library directories.
         extra_library_dirs: Vec<String>,
     },
@@ -726,6 +791,10 @@ pub struct UiStateSnapshot {
     pub we_installed: bool,
     /// Whether this binary is running from a portable ZIP extraction rather than an MSI install.
     pub is_portable_install: bool,
+    /// Point out the Widgets tab, which is new to this user.
+    pub widgets_hint: bool,
+    /// The favorites are being read from Steam.
+    pub importing_favorites: bool,
     /// Built-in 100% free MIT live wallpaper catalog entries.
     pub catalog: Vec<CatalogItem>,
     /// Latest auto-update check snapshot, if completed.
@@ -905,7 +974,7 @@ pub struct UiComboOption {
 pub struct UiMusicSettingsDto {
     /// OS media session filter: `"all"`, `"spotify"`, or `"apple_music"`.
     pub source_filter: String,
-    /// Enable live WASAPI loopback FFT visualizer (`false` disables audio capture entirely).
+    /// Enable the visualizer. Audio-reactive scenes can also request loopback capture.
     pub visualizer_enabled: bool,
     /// Visualizer style: `"bars"`, `"mirror"`, or `"wave"`.
     pub visualizer_style: String,
@@ -913,6 +982,8 @@ pub struct UiMusicSettingsDto {
     pub backdrop_style: String,
     /// Local picture shown behind the Music overlay.
     pub background_path: Option<String>,
+    /// Project directory of the Wallpaper Engine scene rendered behind Music.
+    pub background_wallpaper_path: Option<String>,
     /// Sampling radius in pixels.
     pub background_blur: u8,
     /// Background brightness percentage.
@@ -927,6 +998,8 @@ pub struct UiMusicSettingsDto {
     pub show_progress: bool,
     /// Ignore web browser sessions (e.g. Brave / Chrome YouTube) when `source_filter == "all"`.
     pub exclude_browsers: bool,
+    /// Opt-in HD album cover lookup via Apple iTunes Search API (sends title & artist to Apple).
+    pub fetch_hd_covers: bool,
     /// Render clickable Prev / Play-Pause / Next desktop controls.
     pub show_controls: bool,
 }
@@ -945,6 +1018,7 @@ impl From<&MusicWallpaperConfig> for UiMusicSettingsDto {
             visualizer_style: m.visualizer_style.clone(),
             backdrop_style: m.backdrop_style.clone(),
             background_path: m.background_path.clone(),
+            background_wallpaper_path: m.background_wallpaper_path.clone(),
             background_blur: m.background_blur,
             background_brightness: m.background_brightness,
             background_opacity: m.background_opacity,
@@ -952,6 +1026,7 @@ impl From<&MusicWallpaperConfig> for UiMusicSettingsDto {
             show_track_info: m.show_track_info,
             show_progress: m.show_progress,
             exclude_browsers: m.exclude_browsers,
+            fetch_hd_covers: m.fetch_hd_covers,
             show_controls: m.show_controls,
         }
     }
@@ -967,6 +1042,7 @@ impl UiMusicSettingsDto {
             visualizer_style: self.visualizer_style.clone(),
             backdrop_style: self.backdrop_style.clone(),
             background_path: self.background_path.clone(),
+            background_wallpaper_path: self.background_wallpaper_path.clone(),
             background_blur: self.background_blur,
             background_brightness: self.background_brightness,
             background_opacity: self.background_opacity,
@@ -974,6 +1050,7 @@ impl UiMusicSettingsDto {
             show_track_info: self.show_track_info,
             show_progress: self.show_progress,
             exclude_browsers: self.exclude_browsers,
+            fetch_hd_covers: self.fetch_hd_covers,
             show_controls: self.show_controls,
         };
         cfg.sanitize();
@@ -987,7 +1064,12 @@ impl UiMusicSettingsDto {
 pub struct UiSettingsDto {
     /// Host operating system (`"windows"` or `"linux"`), used by the UI for platform wording.
     pub platform: &'static str,
-    /// UI language code (`"en"`, `"zh-CN"`, `"tr"`, `"es"`, `"ar"`, `"fa"`, or `"ru"`).
+    #[cfg(target_os = "linux")]
+    pub plasma: bool,
+    /// On Hyprland the language of its settings: `"lua"`, `"conf"` or `"unknown"`.
+    #[cfg(target_os = "linux")]
+    pub hyprland: Option<&'static str>,
+    /// UI language code (`"en"`, `"zh-CN"`, `"zh-TW"`, `"tr"`, `"es"`, `"ar"`, `"fa"`, `"fr"`, or `"ru"`).
     pub language: String,
     /// Quality preset identifier (`"low"`, `"medium"`, `"high"`, `"ultra"`, or `"custom"`).
     pub quality_preset: String,
@@ -1052,12 +1134,15 @@ pub struct UiSettingsDto {
     pub shortcuts: Vec<frame_scene::Shortcut>,
     /// Whether "All" leaves out the wallpapers that are in a folder.
     pub hide_foldered_in_all: bool,
+    /// Leave the wallpapers that come with Wallpaper Engine out of the library.
+    pub hide_we_presets: bool,
     /// Active named playlist ID (if selected).
     pub active_playlist_id: Option<String>,
     /// Optional per-display playlist and interval overrides (#78).
     pub monitor_playlists: BTreeMap<String, MonitorPlaylistConfig>,
     /// Longest time one wallpaper stays on an OLED display.
     pub oled_care: frame_scene::OledCare,
+    pub day_playlists: frame_scene::DayPlaylists,
     /// Number of wallpapers currently hidden from the Installed library (#77).
     pub hidden_count: usize,
     /// Prefer discrete/high-performance GPU.
@@ -1070,6 +1155,9 @@ pub struct UiSettingsDto {
     /// Minimize UI window to system tray on close (`X`).
     pub close_to_tray: bool,
     pub hide_desktop_icons_minutes: u32,
+    pub hide_taskbar_when_idle: bool,
+    pub parallax_off: bool,
+    pub sound_reaction_off: bool,
     /// Launch minimized in tray when signing into Windows.
     pub start_with_windows: bool,
     /// Match static Windows desktop wallpaper to a still of the active live wallpaper (#57).
@@ -1094,6 +1182,10 @@ pub struct UiSettingsDto {
     pub we_assets_override: Option<String>,
     /// Proxy YouTube is reached through, empty for none.
     pub youtube_proxy: String,
+    /// Link of the Steam profile to import favorites from, empty for none.
+    pub steam_profile: String,
+    /// Alignment of pictures and videos that have none of their own.
+    pub default_alignment: String,
     /// Custom library folder paths.
     pub extra_library_dirs: Vec<String>,
     /// Built-in Now Playing / Music wallpaper toggles.
@@ -1104,6 +1196,10 @@ impl From<&AppSettings> for UiSettingsDto {
     fn from(s: &AppSettings) -> Self {
         Self {
             platform: std::env::consts::OS,
+            #[cfg(target_os = "linux")]
+            plasma: frame_desktop_host::DesktopHost::is_plasma_session(),
+            #[cfg(target_os = "linux")]
+            hyprland: frame_desktop_host::DesktopHost::hyprland_config_language(),
             language: s.language.clone(),
             quality_preset: s.quality_preset.clone(),
             target_fps: s.target_fps,
@@ -1137,9 +1233,11 @@ impl From<&AppSettings> for UiSettingsDto {
             library_folders: s.library_folders.clone(),
             shortcuts: s.shortcuts.clone(),
             hide_foldered_in_all: s.hide_foldered_in_all,
+            hide_we_presets: s.hide_we_presets,
             active_playlist_id: s.active_playlist_id.clone(),
             monitor_playlists: s.monitor_playlists.clone(),
             oled_care: s.oled_care.clone(),
+            day_playlists: s.day_playlists.clone(),
             hidden_count: s.hidden_wallpapers.len(),
             high_perf_gpu: s.high_perf_gpu,
             single_decode_clone: s.single_decode_clone,
@@ -1147,6 +1245,9 @@ impl From<&AppSettings> for UiSettingsDto {
             allow_web_pointer_input: s.allow_web_pointer_input,
             close_to_tray: s.close_to_tray,
             hide_desktop_icons_minutes: s.hide_desktop_icons_minutes,
+            hide_taskbar_when_idle: s.hide_taskbar_when_idle,
+            parallax_off: s.parallax_off,
+            sound_reaction_off: s.sound_reaction_off,
             start_with_windows: s.start_with_windows,
             sync_windows_wallpaper: s.sync_windows_wallpaper,
             sync_windows_lockscreen: s.sync_windows_lockscreen,
@@ -1158,6 +1259,8 @@ impl From<&AppSettings> for UiSettingsDto {
             playlist_shuffle: s.playlist_shuffle,
             playlist_change_on_start: s.playlist_change_on_start,
             youtube_proxy: s.youtube_proxy.clone(),
+            steam_profile: s.steam_profile.clone(),
+            default_alignment: s.default_alignment.clone(),
             we_assets_override: s
                 .we_assets_override
                 .as_ref()
@@ -1185,7 +1288,8 @@ pub fn build_library_items(
 
     // Each item asks the file system a few things; a large library does that on a few threads.
     let built = frame_scene::parallel_map(&scan.entries, |entry| {
-        if settings.is_hidden(&entry.dir) {
+        let preset = entry.source == WallpaperSource::WeDefaultProject;
+        if settings.is_hidden(&entry.dir) || preset && settings.hide_we_presets {
             return None;
         }
         let norm_key = normalize_wallpaper_key(&entry.dir);
@@ -1379,13 +1483,7 @@ fn imported_path_to_ui(
 
         let disp = settings
             .explicit_display_override_for_path(path)
-            .unwrap_or_else(|| {
-                let mut d = frame_scene::WallpaperDisplayOverride::default();
-                if wallpaper_type == "Live2D" {
-                    d.alignment = "contain".to_string();
-                }
-                d
-            });
+            .unwrap_or_else(|| display_without_own(settings, &wallpaper_type));
         return Some(UiWallpaperItem {
             key: key.to_string(),
             id: format!("local:{}", title.to_ascii_lowercase().replace(' ', "_")),
@@ -1482,13 +1580,7 @@ fn imported_path_to_ui(
 
     let disp = settings
         .explicit_display_override_for_path(path)
-        .unwrap_or_else(|| {
-            let mut d = frame_scene::WallpaperDisplayOverride::default();
-            if wallpaper_type == "Live2D" {
-                d.alignment = "contain".to_string();
-            }
-            d
-        });
+        .unwrap_or_else(|| display_without_own(settings, wallpaper_type));
     Some(UiWallpaperItem {
         key: key.to_string(),
         id: format!("file.{ext}"),
@@ -1544,7 +1636,9 @@ fn file_times(path: &Path) -> (u64, u64) {
     let Ok(meta) = std::fs::metadata(path) else {
         return (0, 0);
     };
-    let project = std::fs::metadata(path.join("project.json")).ok();
+    let project = std::fs::metadata(path.join("project.json"))
+        .or_else(|_| std::fs::metadata(path.join(frame_scene::lively::INFO_FILE)))
+        .ok();
     let changed = seconds(project.as_ref().unwrap_or(&meta).modified());
     // Not every file system records a creation time.
     let added = seconds(meta.created());
@@ -1572,13 +1666,7 @@ fn wallpaper_entry_to_ui(
     let audio_ov = settings.audio_override_for_path(&entry.dir);
     let disp = settings
         .explicit_display_override_for_path(&entry.dir)
-        .unwrap_or_else(|| {
-            let mut d = frame_scene::WallpaperDisplayOverride::default();
-            if entry.wallpaper_type == frame_scene::WallpaperType::Live2D {
-                d.alignment = "contain".to_string();
-            }
-            d
-        });
+        .unwrap_or_else(|| display_without_own(settings, entry.type_label()));
     let description = entry
         .project
         .description
@@ -1733,6 +1821,20 @@ fn is_standalone_workshop_copy(canon_target: &Path) -> bool {
     })
 }
 
+/// How a wallpaper of this type is shown that has no settings of its own.
+fn display_without_own(
+    settings: &AppSettings,
+    wallpaper_type: &str,
+) -> frame_scene::WallpaperDisplayOverride {
+    let mut display = frame_scene::WallpaperDisplayOverride::default();
+    match wallpaper_type {
+        "Live2D" => display.alignment = "contain".to_string(),
+        "Video" | "Image" | "GIF" => display.alignment.clone_from(&settings.default_alignment),
+        _ => {}
+    }
+    display
+}
+
 fn property_to_ui(key: &str, prop: &ProjectProperty) -> Option<UiPropertyItem> {
     let raw_type = if prop.property_type.trim().is_empty() {
         "text".to_string()
@@ -1750,7 +1852,9 @@ fn property_to_ui(key: &str, prop: &ProjectProperty) -> Option<UiPropertyItem> {
         readable_label(stripped)
     };
 
-    let step = if raw_type == "slider" {
+    let step = if raw_type == "slider" && prop.step.is_some() {
+        prop.step
+    } else if raw_type == "slider" {
         let range = prop.max.unwrap_or(100.0) - prop.min.unwrap_or(0.0);
         if range <= 2.0 {
             Some(0.01)
@@ -1977,6 +2081,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn music_background_round_trips_through_the_ui() {
+        let dto: UiMusicSettingsDto = serde_json::from_value(serde_json::json!({
+            "backgroundWallpaperPath": "My wallpapers/Waves",
+            "backgroundPath": "old.png"
+        }))
+        .unwrap();
+        let saved = dto.to_config();
+        let snapshot = serde_json::to_value(UiMusicSettingsDto::from(&saved)).unwrap();
+        assert_eq!(snapshot["backgroundWallpaperPath"], "My wallpapers/Waves");
+        assert!(snapshot["backgroundPath"].is_null());
+
+        let picture: UiMusicSettingsDto =
+            serde_json::from_str(r#"{"backgroundPath":"cover.png"}"#).unwrap();
+        assert_eq!(picture.to_config().background_wallpaper_path, None);
+        assert_eq!(
+            picture.to_config().background_path.as_deref(),
+            Some("cover.png")
+        );
+    }
+
+    #[test]
     fn preview_and_entry_paths_cannot_leave_the_wallpaper_folder() {
         let root =
             std::env::temp_dir().join(format!("frame_rust_ui_escape_{}", std::process::id()));
@@ -2016,6 +2141,29 @@ mod tests {
             assert!(previews.is_empty(), "{previews:?}");
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_wallpapers_that_come_with_wallpaper_engine_can_be_left_out() {
+        let entry = |name: &str, source| {
+            WallpaperLibraryEntry::from_media_file(Path::new(name), source).unwrap()
+        };
+        let scan = LibraryScanResult {
+            entries: vec![
+                entry("/we/preset.png", WallpaperSource::WeDefaultProject),
+                entry("/we/own.png", WallpaperSource::WeMyProject),
+                entry("/workshop/1.png", WallpaperSource::SteamWorkshop),
+            ],
+            ..LibraryScanResult::default()
+        };
+        let titles = |settings: &AppSettings| -> Vec<String> {
+            let (items, _) = build_library_items(&scan, settings);
+            items.into_iter().map(|item| item.title).collect()
+        };
+        let mut settings = AppSettings::default();
+        assert_eq!(titles(&settings), ["preset", "own", "1"]);
+        settings.hide_we_presets = true;
+        assert_eq!(titles(&settings), ["own", "1"]);
     }
 
     #[test]
@@ -2063,8 +2211,23 @@ mod tests {
                 .unwrap();
         assert!(matches!(req_mon, UiRequest::SetDefaultMonitor { .. }));
 
+        let hide: UiRequest =
+            serde_json::from_str(r#"{"cmd":"hideWePresets","hide":true}"#).unwrap();
+        assert!(matches!(hide, UiRequest::HideWePresets { hide: true }));
+        let steam: UiRequest =
+            serde_json::from_str(r#"{"cmd":"importSteamFavorites","profile":"x"}"#).unwrap();
+        assert!(matches!(steam, UiRequest::ImportSteamFavorites { profile } if profile == "x"));
+        let sound: UiRequest =
+            serde_json::from_str(r#"{"cmd":"findSound","paths":["C:\\wp\\123"]}"#).unwrap();
+        assert!(matches!(sound, UiRequest::FindSound { paths } if paths == ["C:\\wp\\123"]));
+        let measure: UiRequest =
+            serde_json::from_str(r#"{"cmd":"measure","paths":["C:\\wp\\123"]}"#).unwrap();
+        assert!(matches!(measure, UiRequest::Measure { paths } if paths == ["C:\\wp\\123"]));
+
         let arrange: UiRequest = serde_json::from_str(r#"{"cmd":"openDisplaySettings"}"#).unwrap();
         assert!(matches!(arrange, UiRequest::OpenDisplaySettings));
+        let colors: UiRequest = serde_json::from_str(r#"{"cmd":"openColorSettings"}"#).unwrap();
+        assert!(matches!(colors, UiRequest::OpenColorSettings));
 
         let lang: UiRequest =
             serde_json::from_str(r#"{"cmd":"setLanguage","language":"zh-CN"}"#).unwrap();

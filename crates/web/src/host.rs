@@ -45,7 +45,7 @@ use crate::protocol::{WALLPAPER_PROTOCOL_SCHEME, build_entry_url, serve_local_as
 use crate::shim::{
     MediaPlaybackState, MediaPropertiesEvent, MediaThumbnailEvent, MediaTimelineEvent,
     build_apply_general_properties_js, build_apply_user_properties_js, build_audio_dispatch_js,
-    build_directory_files_js, build_media_properties_js, build_media_thumbnail_js,
+    build_directory_files_js, build_lively_js, build_media_properties_js, build_media_thumbnail_js,
     build_preload_shim_js_with_options, build_resolve_random_file_js, build_set_paused_js,
     project_properties_to_js_map,
 };
@@ -79,6 +79,9 @@ pub enum WebIpcMessage {
 pub struct WebWallpaperConfig {
     /// Root folder of the web wallpaper on disk.
     pub root_dir: PathBuf,
+    /// Folder of the Workshop preset shown with this wallpaper, whose own pictures the page may use
+    /// (Windows only so far).
+    pub preset_dir: Option<PathBuf>,
     /// Relative entry HTML path (e.g. `"index.html"`).
     pub entry_file: String,
     /// Initial physical viewport width.
@@ -158,8 +161,23 @@ const WEB_WALLPAPER_BROWSER_ARGS: &str = "\
 --disable-renderer-backgrounding \
 --disable-backgrounding-occluded-windows";
 
+/// The browser process behind a view. Views of several programs can share one.
+#[cfg(windows)]
+pub(crate) fn browser_process_of(view: &WebView) -> Option<u32> {
+    let mut process = 0;
+    // SAFETY: `process` is writable for the call on this thread's live view.
+    unsafe { view.webview().BrowserProcessId(&mut process) }.ok()?;
+    (process != 0).then_some(process)
+}
+
 #[cfg(windows)]
 impl WebWallpaperView {
+    /// The browser process that this view belongs to and that plays its sound.
+    #[must_use]
+    pub fn browser_process(&self) -> Option<u32> {
+        crate::host::browser_process_of(&self.webview)
+    }
+
     /// Builds and attaches a child WebView2 instance to `parent_window` (e.g. `WallpaperWindow`).
     pub fn build_for_window<W: HasWindowHandle>(
         parent_window: &W,
@@ -191,6 +209,9 @@ impl WebWallpaperView {
             render_scale,
             !config.high_perf_gpu,
         );
+        if let Some(page) = config.project.as_ref().and_then(|p| p.lively.as_ref()) {
+            preload_js.push_str(&build_lively_js(page));
+        }
         if let Some(ref filter) = config.css_filter
             && !filter.trim().is_empty()
         {
@@ -208,6 +229,7 @@ impl WebWallpaperView {
             ));
         }
         let root_for_protocol = config.root_dir.clone();
+        let preset_for_protocol = config.preset_dir.clone();
         let entry_url = build_entry_url(&config.entry_file);
 
         let ipc_inbox: Arc<Mutex<Vec<WebIpcMessage>>> = Arc::new(Mutex::new(Vec::new()));
@@ -235,6 +257,7 @@ impl WebWallpaperView {
             }
             let mut web_context = WebContext::new(Some(data_dir.clone()));
             let root_for_protocol = root_for_protocol.clone();
+            let preset_for_protocol = preset_for_protocol.clone();
             let ipc_sink = Arc::clone(&ipc_sink);
             let dom_ready_sink = Arc::clone(&dom_ready_sink);
             let res = WebViewBuilder::new_with_web_context(&mut web_context)
@@ -248,7 +271,7 @@ impl WebWallpaperView {
                 .with_initialization_script(&preload_js)
                 .with_additional_browser_args(browser_args)
                 .with_custom_protocol(WALLPAPER_PROTOCOL_SCHEME.to_string(), move |_wv_id, req| {
-                    serve_local_asset(&root_for_protocol, &req)
+                    serve_local_asset(&root_for_protocol, preset_for_protocol.as_deref(), &req)
                 })
                 .with_ipc_handler(move |req| {
                     if let Ok(val) = serde_json::from_str::<Value>(req.body()) {
@@ -667,6 +690,11 @@ impl WebWallpaperView {
                 return Ok(());
             }
         }
+        // Through the browser's own input, so that what is under the pointer hears of it coming and
+        // going, and `:hover` applies (#248). A drag goes on as the press began, below.
+        if buttons == 0 && self.send_mouse_event("mouseMoved", local_x, local_y, "") {
+            return Ok(());
+        }
         let js = format!(
             "window.__frameBridge && window.__frameBridge.dispatchMouseMove({local_x}, {local_y}, {buttons});"
         );
@@ -680,14 +708,26 @@ impl WebWallpaperView {
     /// Chromium hands it on to the window under the pointer, which is the desktop. `x` and `y` are
     /// physical pixels on the monitor; `delta` is 120 per notch, positive away from the user.
     pub fn forward_mouse_wheel(&self, x: i32, y: i32, delta: i32) {
-        // The protocol counts in CSS pixels, and a positive `deltaY` scrolls down.
-        let css = |physical: i32| physical as f32 / self.dpi_scale;
-        let message = format!(
-            r#"{{"type":"mouseWheel","x":{},"y":{},"deltaX":0,"deltaY":{}}}"#,
-            css(x),
-            css(y),
-            -delta
+        // A positive `deltaY` scrolls down.
+        self.send_mouse_event(
+            "mouseWheel",
+            x,
+            y,
+            &format!(r#","deltaX":0,"deltaY":{}"#, -delta),
         );
+    }
+
+    /// Tells the page that the pointer has left it, for another monitor.
+    pub fn forward_mouse_leave(&self) {
+        self.send_mouse_event("mouseMoved", -1, -1, "");
+    }
+
+    /// Hands a mouse event to the browser's input pipeline. `x` and `y` are physical pixels on the
+    /// monitor, `more` is further JSON of the message. `false` if it was not taken.
+    fn send_mouse_event(&self, kind: &str, x: i32, y: i32, more: &str) -> bool {
+        // The protocol counts in CSS pixels.
+        let css = |physical: i32| physical as f32 / self.dpi_scale;
+        let message = format!(r#"{{"type":"{kind}","x":{},"y":{}{more}}}"#, css(x), css(y));
         let method = HSTRING::from("Input.dispatchMouseEvent");
         let parameters = HSTRING::from(message);
         // SAFETY: both strings are NUL-terminated and live for the call, which copies them; no
@@ -700,8 +740,10 @@ impl WebWallpaperView {
             )
         };
         if let Err(err) = sent {
-            tracing::debug!(error = %err, "wheel not delivered to the page");
+            tracing::debug!(error = %err, kind, "mouse event not delivered to the page");
+            return false;
         }
+        true
     }
 
     /// Forwards a primary mouse button press or release (plus `click` on release) into the DOM.
@@ -816,8 +858,7 @@ pub fn resolve_web_wallpaper_input(
     input: &Path,
 ) -> Result<(PathBuf, String, Option<WallpaperProject>)> {
     if input.is_dir() {
-        let proj_path = input.join("project.json");
-        if proj_path.is_file() {
+        if WallpaperProject::is_in(input) {
             let project = WallpaperProject::load_from_dir(input)
                 .map_err(|e| WebError::WebView(e.to_string()))?;
             let entry_abs = project

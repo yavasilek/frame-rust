@@ -1,3 +1,4 @@
+pragma ComponentBehavior: Bound
 import QtQuick
 import QtWayland.Compositor
 import "bridge"
@@ -29,7 +30,7 @@ Item {
         interval: 500
         repeat: true
         property int tries: 0
-        running: !!view.surface?.hasContent && !root.desktopListener && tries < 12
+        running: !!root.view.surface?.hasContent && !root.desktopListener && tries < 12
         triggeredOnStart: true
         onTriggered: {
             root.desktopListener = root.findDesktopListener(root.Window.window?.contentItem)
@@ -38,7 +39,7 @@ Item {
     }
 
     Connections {
-        target: view.surface?.hasContent ? root.desktopListener : null
+        target: root.view.surface?.hasContent ? root.desktopListener : null
         function onPositionChanged(mouse) {
             if (!mouse.buttons)
                 root.forwardHover(root.desktopListener, Qt.point(mouse.x, mouse.y))
@@ -52,7 +53,7 @@ Item {
     // Observe the desktop without taking clicks or drags from Plasma.
     HoverHandler {
         parent: root.Window.window?.contentItem ?? null
-        enabled: !root.desktopListener && !!view.surface?.hasContent
+        enabled: !root.desktopListener && !!root.view.surface?.hasContent
         blocking: false
         onPointChanged: {
             if (hovered && !point.pressedButtons)
@@ -60,30 +61,78 @@ Item {
         }
     }
 
-    // Keep one view per screen. Changes on another screen and temporary
-    // visibility changes must not detach a running client's surface.
-    WaylandQuickItem {
-        id: view
+    // A worker can create a placeholder before its actual web surface maps.
+    // Keep the current wallpaper until the replacement has committed a buffer.
+    readonly property var selectedClient: {
+        const title = "frame-rust-wallpaper@" + root.connector
+        const clients = Desktop.clientsByTitle
+        let pending = null
+        for (let i = clients.length - 1; i >= 0; --i) {
+            const client = clients[i]
+            if (!client || client.title !== title || !client.xdgSurface) continue
+            const candidate = client.xdgSurface.surface
+            if (candidate?.hasContent) return client
+            if (!pending && candidate) pending = client
+        }
+        return pending
+    }
+
+    component WallpaperView: WaylandQuickItem {
         anchors.fill: parent
         output: wallpaperOutput
         enabled: false
         inputEventsEnabled: false
         touchEventsEnabled: false
         focusOnClick: false
-        surface: {
-            const title = "frame-rust-wallpaper@" + root.connector
-            const clients = Desktop.clientsByTitle
-            let pending = null
-            for (let i = clients.length - 1; i >= 0; --i) {
-                const client = clients[i]
-                if (!client || client.title !== title || !client.xdgSurface) continue
-                const candidate = client.xdgSurface.surface
-                // Keep showing the previous wallpaper until the new one maps.
-                if (candidate && candidate.hasContent) return candidate
-                if (!pending) pending = candidate
-            }
-            return pending
+    }
+
+    property WaylandQuickItem view: first
+    readonly property WaylandQuickItem spare: view === first ? second : first
+    WallpaperView { id: first }
+    WallpaperView { id: second }
+
+    function releasePrevious() {
+        spare.bufferLocked = false
+        spare.surface = null
+        spare.visible = false
+        view.opacity = 1
+    }
+
+    function showSelected() {
+        const next = selectedClient?.xdgSurface?.surface ?? null
+        if (!view || view.surface === next) return
+
+        // Complete an interrupted fade before reusing its outgoing view.
+        fade.stop()
+        releasePrevious()
+        if (next?.hasContent && view.surface?.hasContent
+                && selectedClient.appId === "io.github.frame_rust.Wallpaper.Fade") {
+            // The supervisor can retire the old worker as soon as the new one
+            // paints. Keep just its last buffer until the animation finishes.
+            view.bufferLocked = true
+            view.z = 0
+            view = spare
+            view.z = 1
+            view.opacity = 0
+            view.surface = next
+            view.visible = true
+            fade.start()
+        } else {
+            view.surface = next
+            view.visible = !!next
         }
+    }
+
+    onSelectedClientChanged: showSelected()
+    Component.onCompleted: showSelected()
+    NumberAnimation {
+        id: fade
+        target: root.view
+        property: "opacity"
+        from: 0
+        to: 1
+        duration: 700
+        onFinished: root.releasePrevious()
     }
 
     // QObject deletes children in creation order. The view must release its

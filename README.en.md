@@ -18,10 +18,10 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/yavasilek/frame-rust/releases"><img src="https://img.shields.io/github/v/release/yavasilek/frame-rust?style=flat-square&color=30363d&labelColor=30363d&label=version" alt="Latest version" /></a>
-  <a href="https://github.com/yavasilek/frame-rust/releases"><img src="https://img.shields.io/github/downloads/yavasilek/frame-rust/total?style=flat-square&color=30363d&labelColor=30363d&label=downloads" alt="Total downloads" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/GPL--3.0-30363d?style=flat-square" alt="GPL-3.0 licence" /></a>
-  <a href="https://rustyard.store/apps/frame-rust/"><img src="https://rustyard.store/badge.svg" alt="Listed on Rustyard" /></a>
+  <a href="https://github.com/yavasilek/frame-rust/releases/latest"><img src="https://img.shields.io/github/v/release/yavasilek/frame-rust?style=flat&amp;logo=github&amp;logoColor=ffffff&amp;label=release&amp;labelColor=20242b&amp;color=c84b14" alt="Latest release" height="26" /></a>&nbsp;
+  <a href="https://github.com/yavasilek/frame-rust/releases"><img src="https://img.shields.io/github/downloads/yavasilek/frame-rust/total?style=flat&amp;logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZmZmZmZmIiBzdHJva2Utd2lkdGg9IjIuNCIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIj48cGF0aCBkPSJNMTIgM3YxMm0wIDBsLTUtNW01IDVsNS01TTQgMjBoMTYiLz48L3N2Zz4%3D&amp;label=downloads&amp;labelColor=20242b&amp;color=15803d" alt="Total downloads" height="26" /></a>&nbsp;
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--only-1d4ed8?style=flat&amp;logo=opensourceinitiative&amp;logoColor=ffffff&amp;labelColor=20242b" alt="License: GPL-3.0-only" height="26" /></a>&nbsp;
+  <a href="https://rustyard.store/apps/frame-rust/"><img src="https://rustyard.store/badge.svg" alt="Listed on Rustyard" height="26" /></a>
 </p>
 
 <p align="center">
@@ -43,7 +43,9 @@ If you use Wallpaper Engine, your Steam subscriptions are already in the library
   <img src="docs/assets/library.webp" alt="The library, with a wallpaper picked and its settings beside it" width="100%" />
 </p>
 
-You can try a wallpaper on the real desktop before keeping it; after a minute it goes back by itself. Each monitor can have its own, or one can stretch across all of them. Playlists change them on a timer, and OLED care moves on to the next one before any has been up too long. While music plays, the wallpaper can become the record that is spinning.
+You can try a wallpaper on the real desktop before keeping it; after a minute it goes back by itself. Each monitor can have its own, or one can stretch across all of them. Playlists change them on a timer or by the time of day, and OLED care moves on to the next one before any has been up too long. While music plays, the wallpaper can become the record that is spinning.
+
+Want to keep your favourite scene behind the song? In **Music → Appearance → Background**, pick a Wallpaper Engine scene from your library. The scene stays silent while the album cover, track details and visualizer appear over it. [How to use scenes in Music](docs/music/README.md).
 
 ## Your desktop
 
@@ -88,7 +90,16 @@ gh attestation verify <the file you downloaded> --repo yavasilek/frame-rust
 
 ### Linux (experimental)
 
-Newer than the Windows version, and expect rough edges. It is tested mostly on Ubuntu 26.04 with GNOME 50, and also runs on KDE Plasma 6, Arch and Hyprland. The release has a `.deb` and an Arch package; the [Linux guide](docs/linux/USER_GUIDE.md) has the steps for each desktop and what does not work there yet.
+Newer than the Windows version, and expect rough edges. It is tested mostly on Ubuntu 26.04 with GNOME 50, and also runs on KDE Plasma 6, Arch and Hyprland. Releases have a `.deb`, a Fedora `.rpm` and an Arch package; the [Linux guide](docs/linux/USER_GUIDE.md) has the steps for each desktop and what does not work there yet.
+
+On Fedora, install the downloaded `.rpm`, log out and in, then turn the GNOME extension on (GNOME only):
+
+```sh
+sudo dnf5 install ./frame-rust-<version>-1.fc44.x86_64.rpm
+gnome-extensions enable frame-rust@zamiul-rashid.github.io
+```
+
+There is no package repository, so there are no automatic updates: [install the newer file](docs/linux/USER_GUIDE.md#fedora) the same way. Remove it with `sudo dnf5 remove frame-rust`.
 
 ### macOS
 
@@ -116,7 +127,7 @@ Only for its scenes and the Steam Workshop: their stock shaders and your subscri
 
 Not every scene looks exactly as it does in Wallpaper Engine. Some effects, custom shaders and lighting cases differ, and 3D shadows and ambient occlusion are simplified. Live2D means Cubism 3 to 5. If a wallpaper looks wrong, [open an issue](https://github.com/yavasilek/frame-rust/issues) with its Workshop ID and a screenshot; most fixes started that way.
 
-The interface speaks English, Turkish, Spanish, Arabic, Persian, Russian and Simplified Chinese.
+The interface speaks English, Turkish, Spanish, French, Arabic, Persian, Russian and Simplified Chinese.
 
 ## The people behind it
 

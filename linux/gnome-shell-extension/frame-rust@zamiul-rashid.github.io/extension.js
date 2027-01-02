@@ -26,8 +26,8 @@
 //  * Otherwise (GNOME 46): fake `skip_taskbar` and filter the window's app out of
 //    `Shell.AppSystem.get_running`.
 //
-// While a wallpaper is adopted and nothing is fullscreen, unredirection is inhibited: Mutter
-// would otherwise scan the wallpaper out directly and not paint the top bar and dock.
+// While an adopted wallpaper is on a monitor that is not fullscreen, unredirection is inhibited:
+// Mutter would otherwise scan the wallpaper out directly and not paint the top bar and dock.
 //
 // Written from the GNOME Shell / Mutter / Clutter API documentation. No subprocesses, no
 // unsafe mode, no eval.
@@ -41,6 +41,8 @@ import Shell from 'gi://Shell';
 
 import {Extension, InjectionManager} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+
+import {WallpaperMirrors} from './mirrors.js';
 
 const APP_ID = 'io.github.frame_rust.Wallpaper';
 const TITLE_PREFIX = 'frame-rust-wallpaper@';
@@ -135,6 +137,7 @@ export default class FrameRustWallpaper extends Extension {
 
         if (!this._useDesktopType)
             this._installFallbackPatches();
+        this._mirrors = new WallpaperMirrors(this._injections, index => this._wallpaperOn(index));
 
         this._exportDBus();
 
@@ -150,6 +153,8 @@ export default class FrameRustWallpaper extends Extension {
     }
 
     disable() {
+        this._mirrors?.destroy();
+        this._mirrors = null;
         for (const [w, entry] of [...this._watched]) {
             for (const id of entry.ids)
                 this._safeDisconnect(w, id);
@@ -472,8 +477,11 @@ export default class FrameRustWallpaper extends Extension {
         }
 
         let focus = NO_FOCUS;
-        const f = global.display.focus_window;
-        if (f && this._countsForPause(f)) {
+        // A dialog is not in the taskbar and does not count, but its application is in use.
+        let f = global.display.focus_window;
+        while (f && !this._countsForPause(f))
+            f = f.get_transient_for();
+        if (f) {
             const index = f.get_monitor();
             const m = Main.layoutManager.monitors[index];
             const connector = connectors.get(index);
@@ -602,6 +610,7 @@ export default class FrameRustWallpaper extends Extension {
         if (entry.adopted)
             this._dropAdoptedSignals(entry.adopted);
         this._syncUnredirect();
+        this._mirrors?.sync();
         if (this._prevFocus === w)
             this._clearPrevFocus();
     }
@@ -618,6 +627,7 @@ export default class FrameRustWallpaper extends Extension {
             return;
         entry.adopted = this._adopt(w);
         this._syncUnredirect();
+        this._mirrors?.sync();
     }
 
     // ---------------------------------------------------------------- adoption
@@ -655,10 +665,16 @@ export default class FrameRustWallpaper extends Extension {
         // (`priv->is_ready`) and then warns on every later move. Older versions have no
         // `configure` signal and place it at once. A window with a size is past that point.
         st.ready = !hasSignal(w, 'configure') || w.get_frame_rect().width > 0;
+        // A move can change the wallpaper's monitor, and with it the unredirect inhibition.
+        const moved = () => {
+            this._place(st);
+            this._syncUnredirect();
+            this._mirrors?.sync();
+        };
         if (!st.ready) {
             st.ids.push(w.connect('shown', () => {
                 st.ready = true;
-                this._place(st);
+                moved();
             }));
         }
 
@@ -674,11 +690,12 @@ export default class FrameRustWallpaper extends Extension {
         if (holder && st.origParent) {
             st.origParent.remove_child(actor);
             holder.add_child(actor);
+            actor.queue_relayout();
         } else {
             console.warn('frame-rust: background group unavailable, wallpaper stays in the window stack');
         }
-        st.ids.push(w.connect('size-changed', () => this._place(st)));
-        st.ids.push(w.connect('position-changed', () => this._place(st)));
+        st.ids.push(w.connect('size-changed', moved));
+        st.ids.push(w.connect('position-changed', moved));
 
         // A DESKTOP-type window takes focus on map; give it back right away.
         if (w.has_focus())
@@ -719,17 +736,27 @@ export default class FrameRustWallpaper extends Extension {
     _release(st) {
         this._dropAdoptedSignals(st);
         const {w, actor} = st;
+        // Before the actor moves: it loses its allocation then, and the shell would clone the window
+        // without a size as soon as it is an ordinary one.
         try {
-            const parent = actor.get_parent();
-            if (st.origParent && parent && parent !== st.origParent) {
-                parent.remove_child(actor);
-                st.origParent.add_child(actor);
-            }
             w.unstick();
             if (st.desktopType)
                 w.set_type(Meta.WindowType.NORMAL);
             else
                 delete w.skip_taskbar;
+        } catch (e) {
+            console.warn(`frame-rust: releasing window failed: ${e.message}`);
+        }
+        // Whatever happened above: `disable` destroys the holder with every actor still in it, and
+        // the shell does not survive the loss of a live window's actor.
+        try {
+            const parent = actor.get_parent();
+            if (st.origParent && parent && parent !== st.origParent) {
+                parent.remove_child(actor);
+                st.origParent.add_child(actor);
+                // Behind an open overview Clutter keeps the lost allocation of the moved actor.
+                actor.queue_relayout();
+            }
         } catch (e) {
             console.warn(`frame-rust: releasing window failed: ${e.message}`);
         }
@@ -744,6 +771,16 @@ export default class FrameRustWallpaper extends Extension {
         return out;
     }
 
+    // The wallpaper's window actor the desktop shows on a monitor: the topmost one, without the
+    // windows that have no picture (a web wallpaper has one of those).
+    _wallpaperOn(index) {
+        const actors = this._adoptedStates()
+            .filter(({w, ready}) => ready && this._monitorRect(w)?.index === index)
+            .map(({actor}) => actor);
+        const topmost = (this._holder?.get_children() ?? []).filter(a => actors.includes(a)).reverse();
+        return topmost.find(a => a.get_texture()?.get_texture()) ?? topmost[0] ?? null;
+    }
+
     _isAdopted(w) {
         return this._watched.get(w)?.adopted != null;
     }
@@ -751,14 +788,18 @@ export default class FrameRustWallpaper extends Extension {
     // ---------------------------------------------------------------- unredirect
 
     // A monitor-sized wallpaper alone on its monitor is a direct scan-out candidate: Mutter then
-    // does not paint the stage, and the top bar and dock vanish. Hold an inhibition while a
-    // wallpaper is adopted, but not while a monitor is fullscreen, so games keep direct scan-out.
-    // Idempotent: called after every change of the adopted windows or of the fullscreen state.
+    // does not paint the stage, and the top bar and dock vanish. Hold an inhibition while an
+    // adopted wallpaper is on a monitor that is not fullscreen. Mutter's switch covers the whole
+    // compositor, so a fullscreen game also loses direct scan-out while another wallpaper monitor
+    // is free. A wallpaper on no known monitor counts as free.
+    // Idempotent: called after every change of the adopted windows, their monitors or the
+    // fullscreen state.
     _syncUnredirect() {
-        let fullscreen = false;
-        for (let i = 0; i < global.display.get_n_monitors(); i++)
-            fullscreen ||= global.display.get_monitor_in_fullscreen(i);
-        this._setUnredirectInhibited(!fullscreen && this._adoptedStates().length > 0);
+        const count = global.display.get_n_monitors();
+        this._setUnredirectInhibited(this._adoptedStates().some(({w}) => {
+            const index = w.get_monitor();
+            return index < 0 || index >= count || !global.display.get_monitor_in_fullscreen(index);
+        }));
     }
 
     // Mutter counts these calls and other extensions hold their own inhibitions, so ours is
@@ -848,6 +889,7 @@ export default class FrameRustWallpaper extends Extension {
         for (const st of this._adoptedStates())
             this._place(st);
         this._syncUnredirect();
+        this._mirrors?.sync();
         this._emit('MonitorsChanged', null, null);
         if (this._stateHandlers.length > 0)
             this._loadConnectors(CONNECTOR_RETRIES);

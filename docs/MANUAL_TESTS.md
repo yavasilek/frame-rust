@@ -303,6 +303,7 @@ cargo build --release -p frame-tools -p frame-ui
 - [ ] **3D `.mdl` Depth-Buffered Scene (`3477054430` — *Cat with headphones on the roof*)**: Double-click *Cat with headphones on the roof* in **Installed** -> verify the 3D cat with pink headphones, rooftop, glowing city windows, and starry sky render cleanly with proper depth occlusion, and moving the mouse across the desktop smoothly turns the cat's head to follow the cursor! Also try WE 3D presets (`Demon Core`, `Neon Sunset`).
 - [ ] **Per-Monitor Independent Wallpapers**: In **Displays**, select a specific monitor and apply a different wallpaper to each monitor (or test CLI `.\target\release\frame-tools.exe run-wallpaper 3477054430 --monitor \\.\DISPLAY1`).
 - [ ] **Playlist Auto-Cycle**: In **Settings**, set **Playlist Auto-Cycle** to `5 min` (optional `Favorites only` + `Shuffle`) and verify wallpapers rotate automatically.
+- [ ] **Shuffle in rounds**: with **Shuffle order** on and a playlist of 5, press **Next Wallpaper** 5 times, with a restart in between: no wallpaper comes twice.
 
 ---
 
@@ -398,6 +399,7 @@ cargo build --release -p frame-tools -p frame-ui
 - [ ] A scene with slow particles or fog (`1960765686`) and a Live2D model move evenly, without hitches.
 - [ ] Inspector buttons stay inside the panel in every language; the playing card shows an accent line and caption.
 - [ ] Download something from Discover: the bottom right shows speed and total, and the panel has values.
+- [ ] Reset the network monitor with no stream running. Simulate a Discover download reporting 0, 65536 and 131072 bytes within 200 ms, then finish it. **Session Total** should still show `128 KB`.
 - [ ] Now Playing tab: every option changes the preview; Apply shows the same layout on the desktop.
 - [ ] Your own music: choose a file for a video, an image, a scene and a web wallpaper. It loops, replaces the wallpaper's sound, stops on mute and on a fullscreen pause, and Remove brings the old sound back.
 - [ ] Tray, with a playlist that has wallpapers: Next Playlist goes through the lists and back to all wallpapers.
@@ -485,6 +487,10 @@ Needs two displays of the same aspect ratio.
 
 - [ ] Settings, Library: with a proxy `http://host:port`, a YouTube video is added and plays; an address without `http://` is refused with a message.
 - [ ] Change sort, thumbnail size, folder and filters, close to the tray and open again: all are as left.
+- [ ] Filter Results, "With Sound": wallpapers with sound of their own or added music stay; a video whose sound track has nothing on it goes. Still on after a restart.
+- [ ] Filter Results, "Resolution": only wallpapers of the ticked groups stay, web pages under "No fixed resolution". Sort by "Size on disk": the largest is first and each shows its size. Both are as left after a restart.
+- [ ] Settings, Library, "Hide the wallpapers that come with Wallpaper Engine": they leave the library at once, one that plays goes on, and "Next Wallpaper" no longer chooses them. Off: they are back.
+- [ ] Settings, Library, "Favorites from Steam": with the link to a public profile, Import adds its favorites that are in the library and says how many are not; pressed again it adds none. A private profile, a wrong link and no network each give their own message, and no favorite is ever removed.
 - [ ] Ctrl+click and Shift+click pick several wallpapers; the right-click menu adds them to a folder and a playlist, and Escape unpicks.
 - [ ] Playlists: "Change when frame-rust starts" on, quit and start: another wallpaper shows, and nothing changes after "Stop".
 - [ ] Playlists, OLED care: turn it on with rotation off and set `maxMinutes` of `oledCare` in `settings.json` to 5: each display that is on changes after five minutes, also when the app was restarted in between; one that is off, or whose playlist is Off, keeps its wallpaper.
@@ -521,3 +527,34 @@ Needs two displays of the same aspect ratio.
 - [ ] White letters on it can be read on a very bright wallpaper, and dark ones (palette Milk) on a dark one.
 - [ ] In the Widgets tab the library and the desktop's picture show the glass too, also after another wallpaper is applied.
 - [ ] Two monitors with different wallpapers: glass shows the one it is on.
+
+## Volume and mute without a restart
+
+- [ ] A scene with music runs. Mute and unmute in the tray and with Ctrl+Alt+M, move the wallpaper's Volume, switch its Wallpaper Audio off and on, change the master volume in Settings and save: the sound follows at once, the scene does not start over, and `frame-tools.exe` keeps its process ID in Task Manager.
+- [ ] The same with a video, a YouTube video and a picture with added music. A web page only mutes.
+- [ ] Mute, apply another wallpaper, unmute: it starts again once, because it has not loaded its sound. After that it follows too.
+- [ ] Two displays, each with a wallpaper that has sound: only one is heard, also after mute and unmute.
+- [ ] Quit the app while a wallpaper plays: no `frame-tools.exe` is left.
+
+## Tray menu and pasting (#315, #350)
+
+- [ ] Right-click the tray icon at 100, 125 and 150 % scaling: the panel stands beside the taskbar, its picture is what the wallpaper shows, each button and page works, arrow keys, Enter and Esc too. It closes on a click elsewhere.
+- [ ] Copy a picture in a browser, press Ctrl+V in the window: it is in the library. The same from Import, Paste Image. In the search box Ctrl+V still pastes text.
+
+## Lively wallpapers
+
+- [ ] Drop a Lively `.zip` (Fluids from `rocksdanister/WebGL-Fluid-Simulation`) on the window and apply it: its settings are in the panel, a change shows on the desktop, it follows music and the cursor.
+
+## Pause by hand (Windows)
+
+- [ ] Pause a scene, a video and a web wallpaper from the tray panel: the picture stays. After 10 seconds the memory of `frame-tools.exe` is down (not for web). Play: it goes on from there, without a dark frame. The same with two displays, and with a display plugged in while paused.
+
+## Widgets on Windows 10 (#406)
+
+- [ ] On Windows 10, or Windows 11 23H2: with a wallpaper shown, a widget is seen above the icons and beneath every program, also after Win+D twice, after Explorer was restarted, and when the wallpaper is stopped and started.
+
+## Install folder (#408)
+
+- [ ] Run the installer, pick another folder with Change, finish: the program starts from there.
+- [ ] Run a newer installer by hand: the folder page already shows that folder.
+- [ ] Update from Settings: only a progress bar, no folder page, the program starts again from the same folder.

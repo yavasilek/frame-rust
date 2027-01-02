@@ -18,9 +18,9 @@ use frame_desktop_host::{
     trim_process_working_set,
 };
 use frame_scene::{
-    AppSettings, MONITOR_PLAYLIST_ALL, MONITOR_PLAYLIST_OFF, MonitorPlaylistConfig, YouTubeQuality,
-    ensure_music_wallpaper_dir, is_single_wallpaper_project_dir, normalize_wallpaper_key,
-    scan_wallpaper_library,
+    AppSettings, MONITOR_PLAYLIST_ALL, MONITOR_PLAYLIST_OFF, MonitorPlaylistConfig,
+    PLAYLIST_FAVORITES, YouTubeQuality, ensure_music_wallpaper_dir,
+    is_single_wallpaper_project_dir, normalize_wallpaper_key, scan_wallpaper_library,
 };
 #[cfg(windows)]
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
@@ -39,11 +39,14 @@ use crate::ipc::{
     UiRequest, UiSettingsDto, UiStateSnapshot, UiToast, UiTrial, UiWallpaperItem,
     build_library_items, build_monitor_items, is_managed_deletable_path, resolve_existing_dir,
 };
+use crate::measure::{Measured, measure};
 #[cfg(target_os = "linux")]
 use crate::protocol::is_trusted_ui_url;
 #[cfg(windows)]
 use crate::protocol::serve_ui_request;
 use crate::protocol::{PreviewRegistry, TRAY_LOGO_PNG, UI_ENTRY_URL, UI_PROTOCOL_SCHEME};
+use crate::recents::Recents;
+use crate::shuffle::{ShuffleRounds, WHOLE_LIBRARY};
 use crate::sources::{
     ExternalDownloadProgress, ExternalSourcePageResult, download_external_wallpaper_with_progress,
     fetch_external_source_page,
@@ -77,8 +80,15 @@ use crate::youtube::{
 #[cfg(windows)]
 #[path = "app_displays.rs"]
 mod displays;
+#[path = "app_favorites.rs"]
+mod favorites;
 #[path = "app_browse.rs"]
 mod picker;
+#[path = "app_recents.rs"]
+mod recent;
+#[cfg(windows)]
+#[path = "app_tray.rs"]
+mod tray_menu;
 #[path = "app_trial.rs"]
 mod trying;
 #[path = "app_upkeep.rs"]
@@ -433,6 +443,23 @@ impl UiSession {
         let _ = self.webview.evaluate_script(&script);
     }
 
+    fn push_sound(&self, found: &[(String, bool)]) {
+        let Ok(json) = serde_json::to_string(found) else {
+            return;
+        };
+        let script = format!("window.__frameReceiveSound && window.__frameReceiveSound({json});");
+        let _ = self.webview.evaluate_script(&script);
+    }
+
+    fn push_measured(&self, found: &[(String, Measured)]) {
+        let Ok(json) = serde_json::to_string(found) else {
+            return;
+        };
+        let script =
+            format!("window.__frameReceiveMeasured && window.__frameReceiveMeasured({json});");
+        let _ = self.webview.evaluate_script(&script);
+    }
+
     fn push_external_page(&self, page: &ExternalSourcePageResult) {
         let Ok(json) = serde_json::to_string(page) else {
             return;
@@ -535,6 +562,25 @@ struct ExternalDownloadOutcome {
     result: Result<PathBuf, String>,
 }
 
+/// Looks at every wallpaper in `paths` on a thread of its own and sends what `look` says about it.
+fn look_into<T: Send + 'static>(
+    paths: Vec<String>,
+    tx: Sender<Vec<(String, T)>>,
+    look: fn(&std::path::Path) -> T,
+) {
+    std::thread::spawn(move || {
+        // In parts, so that a large library on a slow disk fills in step by step.
+        for part in paths.chunks(64) {
+            let found = frame_scene::parallel_map(part, |path| (path.clone(), look(path.as_ref())));
+            if tx.send(found).is_err() {
+                return;
+            }
+            #[cfg(target_os = "linux")]
+            crate::window::wake_main_loop();
+        }
+    });
+}
+
 /// Notes that `id` is being downloaded; `false` if it already is, as two downloads would write
 /// the same files. The one on its way then also applies the wallpaper if `apply` asks for it.
 fn start_download(running: &mut BTreeMap<String, bool>, id: &str, apply: bool) -> bool {
@@ -569,6 +615,10 @@ pub struct UiApp {
     previews: PreviewRegistry,
     supervisor: WallpaperSupervisor,
     tray: Option<SystemTrayIcon>,
+    recents: Recents,
+    /// The panel of the tray icon.
+    #[cfg(windows)]
+    tray_menu: tray_menu::TrayMenu,
     #[cfg(windows)]
     icons: crate::icons::IconAutoHider,
     hotkeys: Option<GlobalHotkeys>,
@@ -577,12 +627,18 @@ pub struct UiApp {
     /// interval change, or when it started rotating.
     playlist_last_cycles: BTreeMap<String, Instant>,
     shuffle_nonce: u64,
+    shuffle_rounds: ShuffleRounds,
     session: Option<UiSession>,
     ipc_inbox: Arc<Mutex<Vec<UiRequest>>>,
     picker: picker::PickerState,
     trial: trying::TrialState,
     workshop_tx: Sender<WorkshopPageResult>,
     workshop_rx: Receiver<WorkshopPageResult>,
+    sound_tx: Sender<Vec<(String, bool)>>,
+    sound_rx: Receiver<Vec<(String, bool)>>,
+    measured_tx: Sender<Vec<(String, Measured)>>,
+    measured_rx: Receiver<Vec<(String, Measured)>>,
+    steam_import: Option<favorites::SteamImport>,
     external_tx: Sender<ExternalSourcePageResult>,
     external_rx: Receiver<ExternalSourcePageResult>,
     external_dl_prog_tx: Sender<ExternalDownloadProgress>,
@@ -640,12 +696,18 @@ pub struct UiApp {
 
 #[cfg(windows)]
 fn language_from_windows_lang_id(lang_id: u16) -> &'static str {
+    if matches!(lang_id, 0x0404 | 0x0c04 | 0x1404 | 0x7c04) {
+        return "zh-TW";
+    }
     match lang_id & 0x03ff {
         0x0004 => "zh-CN",
         0x001f => "tr",
         0x000a => "es",
+        0x0016 => "pt-BR",
+        0x002a => "vi",
         0x0001 => "ar",
         0x0029 => "fa",
+        0x000c => "fr",
         0x0019 => "ru",
         _ => "en",
     }
@@ -668,10 +730,20 @@ fn language_from_locale(var: impl Fn(&str) -> Option<String>) -> &'static str {
         .filter(|v| !v.is_empty() && locale != "C" && locale != "POSIX")
         .unwrap_or(locale);
     for entry in preferred.split(':') {
+        let language = entry.to_ascii_lowercase().replace('_', "-");
+        if ["zh-tw", "zh-hk", "zh-mo", "zh-hant"]
+            .iter()
+            .any(|tag| language.starts_with(tag))
+        {
+            return "zh-TW";
+        }
         match entry.split(['_', '.', '@', '-']).next() {
             Some("zh") => return "zh-CN",
+            Some("pt") => return "pt-BR",
+            Some("vi") => return "vi",
             Some("tr") => return "tr",
             Some("fa") => return "fa",
+            Some("fr") => return "fr",
             Some("ru") => return "ru",
             Some("en" | "C" | "POSIX") => return "en",
             _ => {}
@@ -710,6 +782,15 @@ fn tray_labels_for_language(language: &str) -> TrayLabels {
         unmute: tr_or(language, "tray.unmute", &defaults.unmute).to_string(),
         next_wallpaper: tr_or(language, "tray.nextWallpaper", &defaults.next_wallpaper).to_string(),
         next_playlist: tr_or(language, "tray.nextPlaylist", &defaults.next_playlist).to_string(),
+        #[cfg(target_os = "linux")]
+        previous_wallpaper: tr_or(
+            language,
+            "tray.previousWallpaper",
+            &defaults.previous_wallpaper,
+        )
+        .to_string(),
+        #[cfg(target_os = "linux")]
+        recents: tr_or(language, "tray.recents", &defaults.recents).to_string(),
         reload: tr_or(language, "tray.reload", &defaults.reload).to_string(),
         exit: tr_or(language, "tray.exit", &defaults.exit).to_string(),
     }
@@ -757,8 +838,14 @@ impl UiApp {
             tray_labels_for_language(&settings.language),
         )
         .ok();
+        #[cfg(windows)]
+        if let Some(tray) = &tray {
+            tray.set_has_panel(true);
+        }
         let ipc_inbox = Arc::new(Mutex::new(Vec::new()));
         let (workshop_tx, workshop_rx) = mpsc::channel();
+        let (sound_tx, sound_rx) = mpsc::channel();
+        let (measured_tx, measured_rx) = mpsc::channel();
         let (external_tx, external_rx) = mpsc::channel();
         let (external_dl_prog_tx, external_dl_prog_rx) = mpsc::channel();
         let (external_dl_tx, external_dl_rx) = mpsc::channel();
@@ -785,6 +872,8 @@ impl UiApp {
             None
         };
 
+        let shuffle_rounds = ShuffleRounds::load(config_path.with_file_name("shuffle.json"));
+        let recents = Recents::load(config_path.with_file_name("recents.json"));
         let mut app = Self {
             config,
             config_path,
@@ -798,18 +887,27 @@ impl UiApp {
             previews,
             supervisor,
             tray,
+            recents,
+            #[cfg(windows)]
+            tray_menu: tray_menu::TrayMenu::default(),
             #[cfg(windows)]
             icons,
             hotkeys,
             playlist_cursors: BTreeMap::new(),
             playlist_last_cycles: BTreeMap::new(),
             shuffle_nonce: 0,
+            shuffle_rounds,
             session: None,
             ipc_inbox,
             picker: Default::default(),
             trial: Default::default(),
             workshop_tx,
             workshop_rx,
+            sound_tx,
+            sound_rx,
+            measured_tx,
+            measured_rx,
+            steam_import: None,
             external_tx,
             external_rx,
             external_dl_prog_tx,
@@ -881,13 +979,16 @@ impl UiApp {
         }
         app.rescan_library();
         trim_process_working_set();
+        // Before anything is shown: the names of the displays may be others than last time.
+        #[cfg(windows)]
+        app.follow_display_names();
         // Chosen before the resume below, so that the old wallpaper is not loaded first.
         if app.config.auto_resume
             && app.settings.playlist_change_on_start
             && !app.settings.wallpapers_stopped
             && !app.settings.monitors.is_empty()
         {
-            app.choose_next_wallpapers(&app.current_rotation_targets(), false);
+            app.choose_next_wallpapers(&app.current_rotation_targets(), false, false);
         }
         #[cfg(target_os = "linux")]
         {
@@ -906,6 +1007,7 @@ impl UiApp {
                 had_assignments,
                 resumed_ok,
                 tray_ready = app.tray.is_some(),
+                portable = is_portable_install(),
                 "frame-rust startup completed"
             );
             if had_assignments && !resumed_ok {
@@ -1025,6 +1127,8 @@ impl UiApp {
             for cmd in tray_cmds {
                 self.handle_tray(cmd);
             }
+            #[cfg(windows)]
+            self.tend_tray_panel();
             let hotkey_acts = self
                 .hotkeys
                 .as_mut()
@@ -1035,6 +1139,8 @@ impl UiApp {
                     HotkeyAction::TogglePause => self.handle_tray(TrayCommand::TogglePause),
                     HotkeyAction::ToggleMute => self.handle_tray(TrayCommand::ToggleMute),
                     HotkeyAction::NextWallpaper => self.handle_tray(TrayCommand::NextWallpaper),
+                    #[cfg(target_os = "linux")]
+                    HotkeyAction::PreviousWallpaper => self.open_previous(),
                     // The worker rewinds its own player, so nothing on screen blinks (#94).
                     #[cfg(windows)]
                     HotkeyAction::Replay => self.supervisor.replay(),
@@ -1064,6 +1170,17 @@ impl UiApp {
                     session.push_workshop_page(&page_res);
                 }
             }
+            while let Ok(found) = self.sound_rx.try_recv() {
+                if let Some(ref session) = self.session {
+                    session.push_sound(&found);
+                }
+            }
+            while let Ok(found) = self.measured_rx.try_recv() {
+                if let Some(ref session) = self.session {
+                    session.push_measured(&found);
+                }
+            }
+            self.tick_steam_import();
             while let Ok(ext_res) = self.external_rx.try_recv() {
                 if let Some(ref err) = ext_res.error {
                     tracing::warn!("external source `{}` failed: {err}", ext_res.source);
@@ -1306,6 +1423,9 @@ impl UiApp {
             };
             if last_workshop_watch.elapsed() >= watch_interval {
                 last_workshop_watch = Instant::now();
+                let we_assets = self.settings.we_assets_override.as_deref();
+                self.watcher
+                    .attach_if_missing(|| detect_workshop_dir(we_assets));
                 let newly_sub = self.watcher.poll_newly_subscribed();
                 if !newly_sub.is_empty() && self.session.is_some() {
                     let id = newly_sub[0].clone();
@@ -1506,11 +1626,18 @@ impl UiApp {
                 let minutes = self.settings.hide_desktop_icons_minutes;
                 let after =
                     (minutes > 0).then(|| Duration::from_secs(u64::from(minutes.min(1440)) * 60));
-                if self.icons.tick(after) {
+                if self.icons.tick(after, self.settings.hide_taskbar_when_idle) {
                     timeout_ms.min(100)
                 } else {
                     timeout_ms
                 }
+            };
+            // The numbers in the panel are fresh every second.
+            #[cfg(windows)]
+            let timeout_ms = if self.tray_menu.is_open() {
+                timeout_ms.min(250)
+            } else {
+                timeout_ms
             };
             let wake_handle = self
                 .single_instance
@@ -1822,6 +1949,8 @@ impl UiApp {
         let (items, preview_map) = build_library_items(&scan, &self.settings);
         self.previews.replace_all(preview_map);
         self.library = items;
+        #[cfg(target_os = "linux")]
+        self.sync_tray_recents();
     }
 
     /// Adds the folders and screen playlists of Wallpaper Engine to the ones here, and says what
@@ -1950,6 +2079,9 @@ impl UiApp {
         if let Some(ref mut tray) = self.tray {
             tray.update_status(paused, muted, &tip);
         }
+        self.note_recent();
+        #[cfg(target_os = "linux")]
+        self.sync_tray_recents();
     }
 
     /// Saves the settings; the next [`Self::push_state_to_ui`] says so if that failed.
@@ -2005,6 +2137,8 @@ impl UiApp {
             app_version: CURRENT_VERSION.to_string(),
             we_installed: self.we_installed,
             is_portable_install: is_portable_install(),
+            widgets_hint: self.points_out_widgets(),
+            importing_favorites: self.steam_import.is_some(),
             catalog: list_free_catalog(&installed_ids),
             update_info: self.latest_update.clone(),
             toast,
@@ -2019,6 +2153,21 @@ impl UiApp {
         }
     }
 
+    /// Whether to point out the Widgets tab. Only while the version that brought attention to it is
+    /// the current one, once, and not to someone who has had widgets.
+    fn points_out_widgets(&self) -> bool {
+        #[cfg(windows)]
+        {
+            is_widgets_release(CURRENT_VERSION)
+                && !self.settings.widgets_tab_seen
+                && !self.widgets.ever_used()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
     fn handle_tray(&mut self, cmd: TrayCommand) {
         match cmd {
             TrayCommand::OpenUi => {
@@ -2029,6 +2178,10 @@ impl UiApp {
             TrayCommand::NextWallpaper => {
                 self.advance_playlist();
             }
+            #[cfg(target_os = "linux")]
+            TrayCommand::PreviousWallpaper => self.open_previous(),
+            #[cfg(target_os = "linux")]
+            TrayCommand::OpenRecent(path) => self.open_recent(Some(&path)),
             TrayCommand::NextPlaylist => {
                 self.next_playlist();
             }
@@ -2040,7 +2193,11 @@ impl UiApp {
                     Ok(()) => Some(UiToast {
                         kind: "info".into(),
                         message: if next {
-                            self.tr_ui("toast.wallpaperPaused", "Wallpaper paused (0% GPU)")
+                            if self.supervisor.has_live_workers() {
+                                self.tr_ui("status.paused", "Paused")
+                            } else {
+                                self.tr_ui("toast.wallpaperPaused", "Wallpaper paused (0% GPU)")
+                            }
                         } else {
                             self.tr_ui("toast.wallpaperResumed", "Wallpaper resumed")
                         },
@@ -2055,7 +2212,7 @@ impl UiApp {
             TrayCommand::ToggleMute => {
                 self.settings.muted = !self.settings.muted;
                 self.save_settings();
-                let _ = self.supervisor.reload(&self.settings);
+                let _ = self.supervisor.update_sound(&self.settings);
                 self.sync_tray_tooltip();
                 self.push_state_to_ui(Some(UiToast {
                     kind: "info".into(),
@@ -2116,10 +2273,14 @@ impl UiApp {
             UiRequest::SetLanguage { language } => {
                 self.settings.language = match language.as_str() {
                     "zh-CN" => "zh-CN",
+                    "zh-TW" => "zh-TW",
                     "tr" => "tr",
                     "es" => "es",
+                    "pt-BR" => "pt-BR",
+                    "vi" => "vi",
                     "ar" => "ar",
                     "fa" => "fa",
+                    "fr" => "fr",
                     "ru" => "ru",
                     _ => "en",
                 }
@@ -2201,6 +2362,7 @@ impl UiApp {
             UiRequest::StopWallpaper => {
                 self.drop_trial();
                 self.supervisor.stop();
+                self.supervisor.restore_static_wallpapers();
                 // Remembered, or the next start would bring the wallpaper back.
                 self.settings.wallpapers_stopped = true;
                 self.save_settings();
@@ -2291,7 +2453,7 @@ impl UiApp {
                     && self
                         .supervisor
                         .has_active_path(&normalize_wallpaper_key(&wp_path))
-                    && let Err(e) = self.supervisor.reload(&self.settings)
+                    && let Err(e) = self.supervisor.update_sound(&self.settings)
                 {
                     reload_err = Some(e);
                 }
@@ -2342,6 +2504,7 @@ impl UiApp {
             UiRequest::SaveWallpaperDisplay {
                 path,
                 alignment,
+                also_align,
                 playback_speed,
                 saturation,
                 hue,
@@ -2394,16 +2557,26 @@ impl UiApp {
                     // A negative number stands for looping.
                     disp.stop_after = u32::try_from(v).ok();
                 }
+                let alignment = disp.alignment.clone();
                 self.settings
                     .set_full_display_override_for_path(&wp_path, disp);
+                for other in also_align.iter().map(std::path::Path::new) {
+                    let mut disp = self.settings.display_override_for_path(other);
+                    disp.alignment.clone_from(&alignment);
+                    self.settings
+                        .set_full_display_override_for_path(other, disp);
+                }
                 self.sync_global_hotkeys();
                 let save_res = self.settings.save(&self.config_path);
                 self.sync_library_overrides();
 
                 let mut reload_err = None;
-                let was_active = self
-                    .supervisor
-                    .has_active_path(&normalize_wallpaper_key(&wp_path));
+                let was_active = std::iter::once(wp_path.as_path())
+                    .chain(also_align.iter().map(std::path::Path::new))
+                    .any(|path| {
+                        self.supervisor
+                            .has_active_path(&normalize_wallpaper_key(path))
+                    });
                 if apply_now.unwrap_or(true) && was_active {
                     if let Err(e) = self.supervisor.reload(&self.settings) {
                         reload_err = Some(e);
@@ -2425,8 +2598,16 @@ impl UiApp {
                     }),
                     (Ok(()), None) => Some(UiToast {
                         kind: "ok".into(),
-                        message: self
-                            .tr_ui("toast.displaySaved", "Display alignment & speed saved"),
+                        message: if also_align.is_empty() {
+                            self.tr_ui("toast.displaySaved", "Display alignment & speed saved")
+                        } else {
+                            let count = (also_align.len() + 1).to_string();
+                            self.tr_ui_fmt(
+                                "toast.alignedCount",
+                                "Alignment set for {count} wallpapers",
+                                &[("count", count.as_str())],
+                            )
+                        },
                     }),
                 };
                 self.push_state_to_ui(toast);
@@ -2604,6 +2785,59 @@ impl UiApp {
                 };
                 self.push_state_to_ui(toast);
             }
+            UiRequest::PlayPlaylist {
+                id,
+                favorites,
+                monitor,
+                interval_minutes,
+            } => {
+                if id.is_none() {
+                    self.settings.playlist_favorites_only = favorites;
+                }
+                let per_monitor = self
+                    .settings
+                    .display_mode
+                    .eq_ignore_ascii_case("per_monitor");
+                match monitor.filter(|_| per_monitor) {
+                    Some(display) => {
+                        self.settings.set_monitor_playlist(
+                            display.clone(),
+                            frame_scene::MonitorPlaylistConfig {
+                                playlist_id: Some(
+                                    id.unwrap_or_else(|| MONITOR_PLAYLIST_ALL.to_string()),
+                                ),
+                                interval_minutes: Some(interval_minutes.min(1440)),
+                            },
+                        );
+                        self.play_on(display);
+                    }
+                    None => {
+                        // On all displays: none keeps a list or a time of its own.
+                        self.settings.monitor_playlists.clear();
+                        self.set_playlist_interval(interval_minutes);
+                        self.show_playlist(id);
+                    }
+                }
+            }
+            UiRequest::WidgetsTabSeen => {
+                if !std::mem::replace(&mut self.settings.widgets_tab_seen, true) {
+                    self.save_settings();
+                }
+            }
+            UiRequest::SaveDayPlaylists { enabled, times } => {
+                let day = &mut self.settings.day_playlists;
+                day.enabled = enabled;
+                day.times = times;
+                if !enabled {
+                    // Switched on again, the time it is then counts at once.
+                    day.applied.clear();
+                }
+                self.settings.sanitize();
+                self.save_settings();
+                // Look at the clock now, not only after the usual wait.
+                self.rotation_check = Instant::now();
+                self.push_state_to_ui(None);
+            }
             UiRequest::SaveOledCare {
                 enabled,
                 max_minutes,
@@ -2732,6 +2966,7 @@ impl UiApp {
                 let toast = self.import_wallpaper_engine();
                 self.push_state_to_ui(Some(toast));
             }
+            UiRequest::ImportSteamFavorites { profile } => self.import_steam_favorites(&profile),
             UiRequest::RestoreHiddenWallpapers => {
                 let restored = self.settings.clear_hidden_wallpapers();
                 self.save_settings();
@@ -2745,6 +2980,18 @@ impl UiApp {
                         &[("count", count_s.as_str())],
                     ),
                 }));
+            }
+            UiRequest::HideWePresets { hide } => {
+                self.settings.hide_we_presets = hide;
+                self.save_settings();
+                self.rescan_library();
+                self.push_state_to_ui(None);
+            }
+            UiRequest::FindSound { paths } => {
+                look_into(paths, self.sound_tx.clone(), frame_scene::has_sound);
+            }
+            UiRequest::Measure { paths } => {
+                look_into(paths, self.measured_tx.clone(), measure);
             }
             UiRequest::DeleteDownloadedWallpaper { path } => {
                 let wp_path = PathBuf::from(&path);
@@ -2838,7 +3085,7 @@ impl UiApp {
                         match crate::archive::extract_wallpaper_archive(&chosen) {
                             Ok(extracted) => {
                                 last_name = extracted.title;
-                                added += 1;
+                                added += extracted.wallpapers;
                                 continue;
                             }
                             Err(err) => {
@@ -2857,7 +3104,11 @@ impl UiApp {
                             .and_then(|n| n.to_str())
                             .unwrap_or("")
                             .to_ascii_lowercase();
-                        if fname == "project.json" || fname == "scene.json" || ext == "pkg" {
+                        if matches!(
+                            fname.as_str(),
+                            "project.json" | "livelyinfo.json" | "scene.json"
+                        ) || ext == "pkg"
+                        {
                             chosen
                                 .parent()
                                 .map(std::path::Path::to_path_buf)
@@ -2928,6 +3179,31 @@ impl UiApp {
                     None => toast,
                 }));
             }
+            UiRequest::ImportPastedImage { data, title } => {
+                let root = crate::sources::external_downloads_dir();
+                let toast = match crate::paste::save_pasted_picture(&root, &data, &title) {
+                    Ok(_) => {
+                        self.rescan_library();
+                        UiToast {
+                            kind: "ok".into(),
+                            message: self.tr_ui_fmt(
+                                "toast.imported",
+                                "Imported {name}",
+                                &[("name", title.as_str())],
+                            ),
+                        }
+                    }
+                    Err(err) => UiToast {
+                        kind: "error".into(),
+                        message: self.tr_ui_fmt(
+                            "toast.pasteFailed",
+                            "Could not paste the image: {error}",
+                            &[("error", err.as_str())],
+                        ),
+                    },
+                };
+                self.push_state_to_ui(Some(toast));
+            }
             UiRequest::SaveSettings {
                 quality_preset,
                 target_fps,
@@ -2960,6 +3236,9 @@ impl UiApp {
                 single_decode_clone,
                 close_to_tray,
                 hide_desktop_icons_minutes,
+                hide_taskbar_when_idle,
+                parallax_off,
+                sound_reaction_off,
                 start_with_windows,
                 allow_web_redirects,
                 allow_web_pointer_input,
@@ -2972,8 +3251,11 @@ impl UiApp {
                 language,
                 we_assets_override,
                 youtube_proxy,
+                steam_profile,
+                default_alignment,
                 extra_library_dirs,
             } => {
+                let before = self.settings.clone();
                 let old_extra = self.settings.extra_library_dirs.clone();
                 let old_assets = self.settings.we_assets_override.clone();
                 // Either change saves what runs now as an assignment.
@@ -3091,6 +3373,15 @@ impl UiApp {
                 if let Some(mins) = hide_desktop_icons_minutes {
                     self.settings.hide_desktop_icons_minutes = mins.min(1440);
                 }
+                if let Some(hide) = hide_taskbar_when_idle {
+                    self.settings.hide_taskbar_when_idle = hide;
+                }
+                if let Some(off) = parallax_off {
+                    self.settings.parallax_off = off;
+                }
+                if let Some(off) = sound_reaction_off {
+                    self.settings.sound_reaction_off = off;
+                }
                 if let Some(ct) = close_to_tray {
                     self.settings.close_to_tray = ct;
                 }
@@ -3138,6 +3429,14 @@ impl UiApp {
                     }
                     crate::youtube::set_proxy(&self.settings.youtube_proxy);
                 }
+                if let Some(alignment) = default_alignment {
+                    self.settings.default_alignment = alignment;
+                    self.settings.sanitize();
+                    self.sync_library_overrides();
+                }
+                if let Some(Err(err)) = steam_profile.map(|link| self.set_steam_profile(&link)) {
+                    autostart_err = autostart_err.or(Some(err));
+                }
                 self.settings.we_assets_override = we_assets_override
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
@@ -3170,6 +3469,8 @@ impl UiApp {
                     }
                     self.supervisor
                         .apply_on_monitor(&new_mon, active, title, &self.settings)
+                } else if self.settings.same_but_for_sound(&before) {
+                    self.supervisor.update_sound(&self.settings)
                 } else {
                     self.supervisor.reload(&self.settings)
                 };
@@ -3516,6 +3817,7 @@ impl UiApp {
                         }));
                         return;
                     }
+                    music.background_wallpaper_path = None;
                     music.background_path = Some(path.to_string_lossy().into_owned());
                     self.handle_ipc(UiRequest::SaveMusicSettings {
                         music,
@@ -3678,14 +3980,23 @@ impl UiApp {
                         match crate::archive::extract_wallpaper_archive(&chosen) {
                             Ok(extracted) => {
                                 self.rescan_library();
-                                let message = self.tr_ui_fmt(
-                                    "toast.extractedArchive",
-                                    "Extracted {title} ({kind}) into library",
-                                    &[
-                                        ("title", extracted.title.as_str()),
-                                        ("kind", extracted.kind_label),
-                                    ],
-                                );
+                                let count = extracted.wallpapers.to_string();
+                                let message = if extracted.wallpapers > 1 {
+                                    self.tr_ui_fmt(
+                                        "toast.importedCount",
+                                        "Imported {count} wallpapers",
+                                        &[("count", count.as_str())],
+                                    )
+                                } else {
+                                    self.tr_ui_fmt(
+                                        "toast.extractedArchive",
+                                        "Extracted {title} ({kind}) into library",
+                                        &[
+                                            ("title", extracted.title.as_str()),
+                                            ("kind", extracted.kind_label),
+                                        ],
+                                    )
+                                };
                                 self.push_state_to_ui(Some(UiToast {
                                     kind: "ok".into(),
                                     message,
@@ -3727,6 +4038,7 @@ impl UiApp {
                             .is_some_and(|n| {
                                 n.eq_ignore_ascii_case("project.json")
                                     || n.eq_ignore_ascii_case("scene.json")
+                                    || n.eq_ignore_ascii_case(frame_scene::lively::INFO_FILE)
                                     || chosen
                                         .extension()
                                         .is_some_and(|e| e.eq_ignore_ascii_case("pkg"))
@@ -4096,6 +4408,15 @@ impl UiApp {
                     }));
                 }
             }
+            UiRequest::OpenColorSettings => {
+                #[cfg(windows)]
+                if let Err(err) = Command::new("explorer.exe")
+                    .arg("ms-settings:colors")
+                    .spawn()
+                {
+                    tracing::warn!("could not open the color settings: {err}");
+                }
+            }
             UiRequest::OpenLogsFolder => {
                 let dir = crate::logs_dir();
                 let _ = std::fs::create_dir_all(&dir);
@@ -4170,6 +4491,11 @@ impl UiApp {
             return;
         };
         let shortcut = shortcut.clone();
+        match shortcut.playlist_id.as_deref() {
+            Some(frame_scene::SHORTCUT_PAUSE) => return self.handle_tray(TrayCommand::TogglePause),
+            Some(frame_scene::SHORTCUT_MUTE) => return self.handle_tray(TrayCommand::ToggleMute),
+            _ => {}
+        }
         // Cloned and spanned displays always show one wallpaper.
         let per_monitor = self
             .settings
@@ -4203,14 +4529,19 @@ impl UiApp {
                         interval_minutes,
                     },
                 );
-                self.save_settings();
-                self.restart_rotation(&display);
-                // One before the first, so that the list starts at its beginning.
-                self.playlist_cursors.insert(display.clone(), usize::MAX);
-                self.advance_playlist_for_targets(&[display], true);
-                self.push_state_to_ui(None);
+                self.play_on(display);
             }
         }
+    }
+
+    /// Shows the first wallpaper of the list that `display` was just given.
+    fn play_on(&mut self, display: String) {
+        self.save_settings();
+        self.restart_rotation(&display);
+        // One before the first, so that the list starts at its beginning.
+        self.playlist_cursors.insert(display.clone(), usize::MAX);
+        self.advance_playlist_for_targets(&[display], true);
+        self.push_state_to_ui(None);
     }
 
     fn sync_library_overrides(&mut self) {
@@ -4257,6 +4588,37 @@ impl UiApp {
         }
     }
 
+    /// Switches to the playlist of the time of day when its time has come (#318). Displays with a
+    /// playlist of their own keep it.
+    fn follow_time_of_day(&mut self) {
+        // Without the library there is nothing to show yet.
+        if !self.settings.day_playlists.enabled || self.library.is_empty() {
+            return;
+        }
+        let (day, minute) = local_day_and_minute();
+        let Some(id) = self.settings.day_playlists.take_due(day, minute) else {
+            return;
+        };
+        let favorites = id == frame_scene::PLAYLIST_FAVORITES;
+        let list = (!favorites && id != MONITOR_PLAYLIST_ALL).then_some(id);
+        let has_any = match list.as_deref() {
+            Some(id) => {
+                let source = EffectivePlaylistSource::Named(id);
+                !pool_indices_for_source(&self.library, &self.settings, source).is_empty()
+            }
+            None => !favorites || self.library.iter().any(|w| w.is_favorite),
+        };
+        // A stopped wallpaper stays stopped, and an empty list would only end the one that plays.
+        if self.settings.wallpapers_stopped || !has_any {
+            self.save_settings();
+            return;
+        }
+        if list.is_none() {
+            self.settings.playlist_favorites_only = favorites;
+        }
+        self.show_playlist(list);
+    }
+
     /// Moves the displays on whose own rotation interval has passed (#78).
     fn rotate_due_displays(&mut self) {
         let now = Instant::now();
@@ -4264,6 +4626,7 @@ impl UiApp {
             return;
         }
         self.rotation_check = now + ROTATION_CHECK_INTERVAL;
+        self.follow_time_of_day();
         let settings = &self.settings;
         // A stopped wallpaper must not come back when a playlist timer runs out.
         if settings.wallpapers_stopped {
@@ -4350,8 +4713,13 @@ impl UiApp {
     /// Removes a wallpaper that left the library from the assignments, favorites and playlists.
     fn forget_wallpaper(&mut self, norm: &str) {
         self.settings.favorites.retain(|k| k != norm);
-        for pl in &mut self.settings.playlists {
-            pl.items.retain(|k| k != norm);
+        let settings = &mut self.settings;
+        for list in settings
+            .playlists
+            .iter_mut()
+            .chain(&mut settings.library_folders)
+        {
+            list.items.retain(|k| k != norm);
         }
         self.unassign_wallpaper(norm);
     }
@@ -4382,7 +4750,8 @@ impl UiApp {
         for t in &targets {
             self.playlist_last_cycles.insert(t.clone(), now);
         }
-        self.advance_playlist_for_targets(&targets, false);
+        let picks = self.next_by_hand(&targets, false);
+        self.show_wallpapers(&picks);
     }
 
     /// Switches the rotation to the playlist after the current one, then back to all wallpapers,
@@ -4425,9 +4794,15 @@ impl UiApp {
         self.advance_playlist_for_targets(&targets, false);
 
         let name = next
-            .and_then(|id| self.settings.playlists.iter().find(|p| p.id == id))
+            .and_then(|id| self.settings.wallpaper_list(&id))
             .map_or_else(
-                || self.tr_ui("settings.playlists.allWallpapers", "All Wallpapers"),
+                || {
+                    if self.settings.playlist_favorites_only {
+                        self.tr_ui("nav.favorites", "Favorites")
+                    } else {
+                        self.tr_ui("settings.playlists.allWallpapers", "All Wallpapers")
+                    }
+                },
                 |p| p.name.clone(),
             );
         self.push_state_to_ui(Some(UiToast {
@@ -4444,8 +4819,23 @@ impl UiApp {
         }
         // "Next wallpaper" moves on from what was there before the trial.
         self.end_trial();
-        let picks = self.choose_next_wallpapers(targets, manual_single);
+        let picks = self.choose_next_wallpapers(targets, manual_single, manual_single);
         self.show_wallpapers(&picks);
+    }
+
+    /// The next wallpapers for somebody who pressed "next": from the whole library when the chosen
+    /// playlist has none to show, as a button that does nothing looks broken.
+    fn next_by_hand(
+        &mut self,
+        targets: &[String],
+        manual_single: bool,
+    ) -> Vec<(String, PathBuf, String)> {
+        if targets.is_empty() || self.library.is_empty() {
+            return Vec::new();
+        }
+        // It moves on from what was there before the trial.
+        self.end_trial();
+        self.choose_next_wallpapers(targets, manual_single, true)
     }
 
     /// Assigns each display in `targets` the next wallpaper from its own effective playlist (#78),
@@ -4456,6 +4846,7 @@ impl UiApp {
         &mut self,
         targets: &[String],
         manual_single: bool,
+        or_any: bool,
     ) -> Vec<(String, PathBuf, String)> {
         // Track currently displayed wallpaper keys across monitors so independent displays sharing
         // the same playlist prefer distinct wallpapers whenever possible.
@@ -4481,7 +4872,16 @@ impl UiApp {
                 }
                 continue;
             }
-            let pool_indices = pool_indices_for_source(&self.library, &self.settings, source);
+            let mut pool_indices = pool_indices_for_source(&self.library, &self.settings, source);
+            let mut list = match source {
+                EffectivePlaylistSource::Named(id) => id.to_string(),
+                _ if self.settings.playlist_favorites_only => PLAYLIST_FAVORITES.to_string(),
+                _ => WHOLE_LIBRARY.to_string(),
+            };
+            if pool_indices.is_empty() && or_any {
+                list = WHOLE_LIBRARY.to_string();
+                pool_indices = (0..self.library.len()).collect();
+            }
             if pool_indices.is_empty() {
                 continue;
             }
@@ -4509,16 +4909,20 @@ impl UiApp {
                 .filter_map(|(pos, k)| other_keys.contains(k).then_some(pos))
                 .collect();
 
-            let start = if self.settings.playlist_shuffle {
+            let pos = if self.settings.playlist_shuffle {
                 self.shuffle_nonce = self.shuffle_nonce.wrapping_add(1);
                 let ticks_100ns = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(1u64, |d| (d.as_nanos() / 100) as u64);
-                shuffle_start_index(ticks_100ns, self.shuffle_nonce)
+                let random = shuffle_start_index(ticks_100ns, self.shuffle_nonce);
+                self.shuffle_rounds
+                    .pick(&list, &keys, random, &current, &used)
             } else {
-                ordered_start_index(self.playlist_cursors.get(target).copied(), &keys, &current)
+                let cursor = self.playlist_cursors.get(target).copied();
+                let start = ordered_start_index(cursor, &keys, &current);
+                pick_next(&keys, start, &current, &used)
             };
-            let Some(pos) = pick_next(&keys, start, &current, &used) else {
+            let Some(pos) = pos else {
                 continue;
             };
             if !self.settings.playlist_shuffle {
@@ -4535,6 +4939,12 @@ impl UiApp {
         if !picks.is_empty() {
             for (target, path, _) in &picks {
                 self.assign_wallpaper(target, path.clone());
+            }
+            if self.settings.playlist_shuffle {
+                let settings = &self.settings;
+                self.shuffle_rounds.save(|list| {
+                    list == PLAYLIST_FAVORITES || settings.wallpaper_list(list).is_some()
+                });
             }
             self.save_settings();
         }
@@ -4576,13 +4986,41 @@ fn is_importable_file(path: &std::path::Path) -> bool {
     };
     let name = lower(path.file_name());
     let ext = lower(path.extension());
-    matches!(name.as_str(), "project.json" | "scene.json")
-        || name.ends_with(".model3.json")
+    matches!(
+        name.as_str(),
+        "project.json" | "livelyinfo.json" | "scene.json"
+    ) || name.ends_with(".model3.json")
         || frame_scene::VIDEO_EXTENSIONS.contains(&ext.as_str())
         || matches!(
             ext.as_str(),
             "gif" | "png" | "jpg" | "jpeg" | "webp" | "bmp" | "html" | "htm" | "exe" | "pkg"
         )
+}
+
+/// The releases that point out the Widgets tab: 3.7.0 and its fixes.
+#[cfg(any(windows, test))]
+fn is_widgets_release(version: &str) -> bool {
+    version.starts_with("3.7.")
+}
+
+/// The day, as [`frame_scene::day_number`] counts, and the minutes since midnight, local time.
+fn local_day_and_minute() -> (i64, u32) {
+    #[cfg(windows)]
+    {
+        // SAFETY: only fills the structure it returns.
+        let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        let day = frame_scene::day_number(t.wYear.into(), t.wMonth.into(), t.wDay.into());
+        (day, u32::from(t.wHour) * 60 + u32::from(t.wMinute))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(t) = gtk::glib::DateTime::now_local() else {
+            return (0, 0);
+        };
+        let day =
+            frame_scene::day_number(t.year().into(), t.month().into(), t.day_of_month().into());
+        (day, (t.hour() * 60 + t.minute()).unsigned_abs())
+    }
 }
 
 /// `true` once a whole rotation interval has passed (`0` minutes = rotation off).
@@ -4643,12 +5081,12 @@ fn effective_monitor_playlist<'a>(
         if pid == MONITOR_PLAYLIST_ALL {
             return EffectivePlaylistSource::AllOrFavorites;
         }
-        if settings.playlists.iter().any(|p| p.id == pid) {
+        if settings.wallpaper_list(pid).is_some() {
             return EffectivePlaylistSource::Named(pid);
         }
     }
     if let Some(global_id) = settings.active_playlist_id.as_deref()
-        && settings.playlists.iter().any(|p| p.id == global_id)
+        && settings.wallpaper_list(global_id).is_some()
     {
         return EffectivePlaylistSource::Named(global_id);
     }
@@ -4666,6 +5104,17 @@ fn effective_monitor_interval_minutes(settings: &AppSettings, target: &str) -> u
         .unwrap_or(settings.playlist_interval_minutes)
 }
 
+/// Where the wallpapers of a list are in the library, in the order of the list, which the user can
+/// change.
+fn in_list_order<'a>(library: impl Iterator<Item = &'a str>, items: &[String]) -> Vec<usize> {
+    let places: std::collections::HashMap<&str, usize> =
+        library.enumerate().map(|(idx, key)| (key, idx)).collect();
+    items
+        .iter()
+        .filter_map(|key| places.get(key.as_str()).copied())
+        .collect()
+}
+
 fn pool_indices_for_source(
     library: &[UiWallpaperItem],
     settings: &AppSettings,
@@ -4674,15 +5123,10 @@ fn pool_indices_for_source(
     match source {
         EffectivePlaylistSource::Off => Vec::new(),
         EffectivePlaylistSource::Named(id) => {
-            let Some(pl) = settings.playlists.iter().find(|p| p.id == id) else {
+            let Some(list) = settings.wallpaper_list(id) else {
                 return Vec::new();
             };
-            let allowed: BTreeSet<&str> = pl.items.iter().map(String::as_str).collect();
-            library
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, w)| allowed.contains(w.norm_key.as_str()).then_some(idx))
-                .collect()
+            in_list_order(library.iter().map(|w| w.norm_key.as_str()), &list.items)
         }
         EffectivePlaylistSource::AllOrFavorites => library
             .iter()
@@ -4797,7 +5241,12 @@ fn ordered_start_index(cursor: Option<usize>, keys: &[&str], current: &str) -> u
 
 /// First pool index from `start` (wrapping) that is neither `current` nor already `used` by another
 /// display in this rotation, relaxing those rules in turn when the pool is too small.
-fn pick_next(keys: &[&str], start: usize, current: &str, used: &[usize]) -> Option<usize> {
+pub(crate) fn pick_next(
+    keys: &[&str],
+    start: usize,
+    current: &str,
+    used: &[usize],
+) -> Option<usize> {
     let order = || (0..keys.len()).map(|i| (start % keys.len() + i) % keys.len());
     order()
         .find(|i| keys[*i] != current && !used.contains(i))
@@ -4875,24 +5324,33 @@ mod tests {
         assert_eq!(of(&[("LANG", "tr_TR.UTF-8")]), "tr");
         assert_eq!(of(&[("LANG", "fa_IR.UTF-8")]), "fa");
         assert_eq!(of(&[("LANG", "ru_RU.UTF-8")]), "ru");
+        assert_eq!(of(&[("LANG", "fr_FR.UTF-8")]), "fr");
+        assert_eq!(of(&[("LANG", "fr_CH.UTF-8")]), "fr");
+        assert_eq!(of(&[("LANG", "pt_BR.UTF-8")]), "pt-BR");
         assert_eq!(
             of(&[("LANG", "en_US.UTF-8"), ("LANGUAGE", "de:zh_CN")]),
             "zh-CN"
         );
         assert_eq!(of(&[("LC_ALL", "C"), ("LANGUAGE", "tr")]), "en");
-        assert_eq!(of(&[("LANG", "fr_FR.UTF-8")]), "en");
+        assert_eq!(of(&[("LANG", "it_IT.UTF-8")]), "en");
+        assert_eq!(of(&[("LANG", "zh_TW.UTF-8")]), "zh-TW");
     }
 
     #[cfg(windows)]
     #[test]
     fn windows_ui_language_detection_uses_supported_languages_and_falls_back_to_english() {
         assert_eq!(language_from_windows_lang_id(0x0804), "zh-CN"); // Chinese (PRC)
-        assert_eq!(language_from_windows_lang_id(0x0404), "zh-CN"); // Chinese (Taiwan)
+        assert_eq!(language_from_windows_lang_id(0x0404), "zh-TW"); // Chinese (Taiwan)
+        assert_eq!(language_from_windows_lang_id(0x0c04), "zh-TW"); // Chinese (Hong Kong)
         assert_eq!(language_from_windows_lang_id(0x041f), "tr"); // Turkish (Turkey)
         assert_eq!(language_from_windows_lang_id(0x0c0a), "es"); // Spanish (Spain)
         assert_eq!(language_from_windows_lang_id(0x240a), "es"); // Spanish (Colombia)
         assert_eq!(language_from_windows_lang_id(0x080a), "es"); // Spanish (Mexico)
+        assert_eq!(language_from_windows_lang_id(0x0416), "pt-BR"); // Portuguese (Brazil)
         assert_eq!(language_from_windows_lang_id(0x0429), "fa"); // Persian (Iran)
+        assert_eq!(language_from_windows_lang_id(0x040c), "fr"); // French (France)
+        assert_eq!(language_from_windows_lang_id(0x100c), "fr"); // French (Switzerland)
+        assert_eq!(language_from_windows_lang_id(0x0c0c), "fr"); // French (Canada)
         assert_eq!(language_from_windows_lang_id(0x0419), "ru"); // Russian (Russia)
         assert_eq!(language_from_windows_lang_id(0x0409), "en"); // English (US)
         assert_eq!(language_from_windows_lang_id(0x0411), "en"); // Japanese
@@ -5179,6 +5637,31 @@ mod tests {
 
         // A display without a wallpaper is left alone.
         assert_eq!(displays(&settings("per_monitor", "default", &[D2])), [D2]);
+    }
+
+    #[test]
+    fn the_widgets_tab_is_pointed_out_in_3_7_only() {
+        let pointed_out =
+            ["3.6.0", "3.7.0", "3.7.1", "3.8.0", "3.70.0", "4.0.0"].map(is_widgets_release);
+        assert_eq!(pointed_out, [false, true, true, false, false, false]);
+    }
+
+    #[test]
+    fn a_list_is_gone_through_in_its_own_order_also_when_it_is_a_folder() {
+        let items = ["c", "gone", "a"].map(String::from);
+        assert_eq!(in_list_order(["a", "b", "c"].into_iter(), &items), [2, 0]);
+
+        let mut s = settings("per_monitor", "default", &[D1]);
+        s.library_folders = vec![frame_scene::NamedPlaylist {
+            id: "folder".into(),
+            name: "Folder".into(),
+            items: items.to_vec(),
+        }];
+        s.active_playlist_id = Some("folder".into());
+        assert_eq!(
+            effective_monitor_playlist(&s, D1),
+            EffectivePlaylistSource::Named("folder")
+        );
     }
 
     #[test]

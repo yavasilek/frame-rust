@@ -214,6 +214,10 @@ fn clamp_finite(val: f32, min: f32, max: f32, fallback: f32) -> f32 {
 pub const MONITOR_PLAYLIST_OFF: &str = "__off__";
 /// Sentinel `MonitorPlaylistConfig::playlist_id` value forcing All Wallpapers (or Favorites) on a display.
 pub const MONITOR_PLAYLIST_ALL: &str = "__all__";
+/// In place of a playlist in a [`Shortcut`]: pause or resume (#325).
+pub const SHORTCUT_PAUSE: &str = "__pause__";
+/// In place of a playlist in a [`Shortcut`]: sound off or on.
+pub const SHORTCUT_MUTE: &str = "__mute__";
 
 /// Optional per-display playlist and auto-cycle interval override (#78).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -257,6 +261,65 @@ pub struct OledCare {
     /// What each display shows and since when. Kept in the settings so that a restart does not
     /// give a wallpaper its whole time again.
     pub shown: BTreeMap<String, ShownWallpaper>,
+}
+
+/// In place of a playlist in a [`PlaylistTime`]: the favorites.
+pub const PLAYLIST_FAVORITES: &str = "__favorites__";
+
+/// From when in the day a playlist plays.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaylistTime {
+    /// Minutes since midnight.
+    pub minute: u32,
+    /// The id of a playlist or folder, [`MONITOR_PLAYLIST_ALL`] or [`PLAYLIST_FAVORITES`].
+    pub playlist_id: String,
+}
+
+/// Playlists that follow the time of day (#318).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DayPlaylists {
+    pub enabled: bool,
+    /// Each plays from its time until that of the next, the last one also after midnight. Sorted.
+    pub times: Vec<PlaylistTime>,
+    /// Which time was put into effect last. What the user picks after it stays until the next,
+    /// also over a restart.
+    pub applied: String,
+}
+
+impl DayPlaylists {
+    /// The playlist that should play now, if that time was not put into effect yet. Marks it as
+    /// done. `day` counts days, `minute` those since midnight.
+    pub fn take_due(&mut self, day: i64, minute: u32) -> Option<String> {
+        if !self.enabled {
+            return None;
+        }
+        let (began, time) = match self.times.iter().rfind(|t| t.minute <= minute) {
+            Some(time) => (day, time),
+            // Before the first of the day, the last one of yesterday goes on.
+            None => (day - 1, self.times.last()?),
+        };
+        let key = format!("{began}|{}|{}", time.minute, time.playlist_id);
+        if key == self.applied {
+            return None;
+        }
+        let id = time.playlist_id.clone();
+        self.applied = key;
+        Some(id)
+    }
+}
+
+/// The number of a day, one more for each. Only differences mean something.
+#[must_use]
+pub fn day_number(year: i64, month: i64, day: i64) -> i64 {
+    // Years from March, so that a leap day is the last of its year.
+    let (year, month) = if month > 2 {
+        (year, month - 3)
+    } else {
+        (year - 1, month + 9)
+    };
+    year * 365 + year / 4 - year / 100 + year / 400 + (month * 153 + 2) / 5 + day
 }
 
 /// A wallpaper on a display, for [`OledCare`].
@@ -314,8 +377,8 @@ const MAX_SHORTCUTS: usize = 32;
 pub struct Shortcut {
     /// As [`parse_shortcut`] reads it, such as `Ctrl+Down`.
     pub keys: String,
-    /// `None` for the next wallpaper, [`MONITOR_PLAYLIST_ALL`] for all wallpapers, else the id of
-    /// the playlist to show.
+    /// `None` for the next wallpaper, [`MONITOR_PLAYLIST_ALL`] for all wallpapers,
+    /// [`SHORTCUT_PAUSE`], [`SHORTCUT_MUTE`], else the id of the playlist to show.
     pub playlist_id: Option<String>,
     /// Device name of the display it is for, `None` for all of them.
     pub monitor: Option<String>,
@@ -434,7 +497,7 @@ pub struct MusicWallpaperConfig {
     /// OS media session filter: `"all"`, `"spotify"`, or `"apple_music"`.
     #[serde(default = "default_music_source_filter")]
     pub source_filter: String,
-    /// Enable live WASAPI loopback FFT audio visualizer (`false` stops audio capture completely).
+    /// Enable the visualizer. Audio-reactive scenes can also request loopback capture.
     #[serde(default = "default_true")]
     pub visualizer_enabled: bool,
     /// Audio visualizer style: `"bars"`, `"mirror"`, or `"wave"`.
@@ -445,6 +508,8 @@ pub struct MusicWallpaperConfig {
     pub backdrop_style: String,
     /// Local picture shown behind the Music overlay.
     pub background_path: Option<String>,
+    /// Project directory of the Wallpaper Engine scene shown behind Music.
+    pub background_wallpaper_path: Option<String>,
     /// Blur radius in pixels of a picture 1920 wide.
     pub background_blur: u8,
     /// Background brightness percentage.
@@ -463,6 +528,10 @@ pub struct MusicWallpaperConfig {
     /// Ignore web browser sessions (e.g. Brave / Chrome YouTube) when `source_filter == "all"`.
     #[serde(default)]
     pub exclude_browsers: bool,
+    /// Opt-in lookup for higher-resolution album covers via Apple iTunes Search API.
+    /// Sends the song's title and artist to Apple when enabled (default: `false`).
+    #[serde(default)]
+    pub fetch_hd_covers: bool,
     /// Render clickable Prev / Play-Pause / Next transport buttons on the desktop.
     #[serde(default = "default_true")]
     pub show_controls: bool,
@@ -476,6 +545,7 @@ impl Default for MusicWallpaperConfig {
             visualizer_style: default_music_visualizer_style(),
             backdrop_style: default_music_backdrop_style(),
             background_path: None,
+            background_wallpaper_path: None,
             background_blur: 0,
             background_brightness: 75,
             background_opacity: 100,
@@ -483,6 +553,7 @@ impl Default for MusicWallpaperConfig {
             show_track_info: true,
             show_progress: true,
             exclude_browsers: false,
+            fetch_hd_covers: false,
             show_controls: true,
         }
     }
@@ -506,6 +577,16 @@ impl MusicWallpaperConfig {
         self.background_blur = self.background_blur.min(24);
         self.background_brightness = self.background_brightness.min(150);
         self.background_opacity = self.background_opacity.min(100);
+        if self
+            .background_wallpaper_path
+            .as_deref()
+            .is_some_and(|p| p.trim().is_empty())
+        {
+            self.background_wallpaper_path = None;
+        }
+        if self.background_wallpaper_path.is_some() {
+            self.background_path = None;
+        }
         self.backdrop_style = match self.backdrop_style.trim().to_ascii_lowercase().as_str() {
             "gradient" | "mesh" => "gradient".to_string(),
             "minimal" | "dark" => "minimal".to_string(),
@@ -524,7 +605,7 @@ fn yes() -> bool {
 pub struct AppSettings {
     /// Schema version for forward migrations.
     pub version: u32,
-    /// UI language code (`"ru"` on first launch; also `"auto"`, `"en"`, `"zh-CN"`, `"tr"`, `"es"`, `"ar"`, `"fa"`, or `"ru"`).
+    /// UI language code (`"ru"` on first launch; `"auto"` follows the system; other bundled languages remain available).
     pub language: String,
     /// Quality preset identifier (`"low"`, `"medium"`, `"high"`, `"ultra"`, or `"custom"`).
     pub quality_preset: String,
@@ -550,10 +631,10 @@ pub struct AppSettings {
     pub pause_on_fullscreen: bool,
     /// Pause rendering and sound when a maximized window covers a monitor.
     pub pause_on_maximized: bool,
-    /// Pause while any application has the focus, whatever the size of its window (Windows only).
+    /// Pause while any application has the focus, whatever the size of its window (not on KDE Plasma).
     #[serde(default)]
     pub pause_on_focus: bool,
-    /// Let a window that pauses one display pause the others too (Windows only).
+    /// Let a window that pauses one display pause the others too (not on KDE Plasma).
     #[serde(default)]
     pub pause_all_displays: bool,
     /// Pause when Windows Battery Saver is active.
@@ -617,6 +698,15 @@ pub struct AppSettings {
     /// Hide the desktop icons after this many idle minutes (`0` = never, the default).
     #[serde(default)]
     pub hide_desktop_icons_minutes: u32,
+    /// Hide the taskbar along with the icons (#322).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hide_taskbar_when_idle: bool,
+    /// Scenes do not move with the mouse (#326).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub parallax_off: bool,
+    /// Scenes and web pages do not hear what the computer plays (#326).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sound_reaction_off: bool,
     /// Launch `frame-ui --minimized` automatically when signing into Windows (default `false`).
     pub start_with_windows: bool,
     /// Match the static Windows desktop wallpaper to a still of the active live wallpaper
@@ -633,11 +723,14 @@ pub struct AppSettings {
     pub onboarding_completed: bool,
     /// Whether the user has dismissed the Steam Workshop first-visit info guide.
     pub workshop_notice_dismissed: bool,
+    /// The Widgets tab was pointed out, or opened. It is done once, in 3.7 only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub widgets_tab_seen: bool,
     /// Automatic playlist wallpaper rotation interval in minutes (`0` = disabled).
     pub playlist_interval_minutes: u32,
     /// Rotate only through Favorite wallpapers when playlist auto-cycle is enabled.
     pub playlist_favorites_only: bool,
-    /// Pick next playlist wallpaper randomly instead of sequentially.
+    /// Show the wallpapers of a playlist in random order, each once before one comes again.
     pub playlist_shuffle: bool,
     /// Favorite wallpaper normalized keys (`normalize_wallpaper_key`).
     #[serde(default)]
@@ -656,6 +749,10 @@ pub struct AppSettings {
     /// Per-monitor wallpaper assignments keyed by Windows display device name
     /// (e.g. `\\.\DISPLAY1`) or `"default"` fallback.
     pub monitors: BTreeMap<String, MonitorWallpaperAssignment>,
+    /// The monitors (device paths) that had each display name, as Windows can swap the names at
+    /// the next boot. See [`Self::follow_displays`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub display_ids: BTreeMap<String, Vec<String>>,
     /// What a monitor without an entry in `monitors` shows: the all-displays wallpaper from
     /// before one display was given its own. Covers monitors that are plugged in later.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -684,12 +781,21 @@ pub struct AppSettings {
     /// `http://host:port` of the proxy YouTube is reached through, empty for none.
     #[serde(default)]
     pub youtube_proxy: String,
+    /// Link of the Steam profile whose favorites can be imported, empty for none.
+    #[serde(default)]
+    pub steam_profile: String,
+    /// Alignment of pictures and videos that have none of their own.
+    #[serde(default = "default_alignment")]
+    pub default_alignment: String,
     /// Move every rotating display on to its next wallpaper when the app starts.
     #[serde(default)]
     pub playlist_change_on_start: bool,
     /// Leave wallpapers that are in a folder out of the "All" view, as Wallpaper Engine does.
     #[serde(default)]
     pub hide_foldered_in_all: bool,
+    /// Leave the wallpapers that come with Wallpaper Engine out of the library.
+    #[serde(default)]
+    pub hide_we_presets: bool,
     /// Currently selected named playlist ID used for rotation and Next Wallpaper (if any).
     #[serde(default)]
     pub active_playlist_id: Option<String>,
@@ -699,6 +805,9 @@ pub struct AppSettings {
     /// Longest time one wallpaper stays on an OLED display.
     #[serde(default)]
     pub oled_care: OledCare,
+    /// Playlists that follow the time of day.
+    #[serde(default)]
+    pub day_playlists: DayPlaylists,
     /// Persistent toggles for the built-in Now Playing / Music wallpaper mode.
     #[serde(default)]
     pub music: MusicWallpaperConfig,
@@ -744,12 +853,16 @@ impl Default for AppSettings {
             single_decode_clone: false,
             wallpapers_stopped: false,
             hide_desktop_icons_minutes: 0,
+            hide_taskbar_when_idle: false,
+            parallax_off: false,
+            sound_reaction_off: false,
             start_with_windows: false,
             sync_windows_wallpaper: true,
             sync_windows_lockscreen: false,
             check_for_updates: true,
             onboarding_completed: false,
             workshop_notice_dismissed: false,
+            widgets_tab_seen: false,
             playlist_interval_minutes: 0,
             playlist_favorites_only: false,
             playlist_shuffle: true,
@@ -759,6 +872,7 @@ impl Default for AppSettings {
             extra_library_dirs: Vec::new(),
             imported_wallpapers: Vec::new(),
             monitors: BTreeMap::new(),
+            display_ids: BTreeMap::new(),
             other_monitors: None,
             wallpaper_properties: BTreeMap::new(),
             wallpaper_audio: BTreeMap::new(),
@@ -767,11 +881,15 @@ impl Default for AppSettings {
             library_folders: Vec::new(),
             shortcuts: Vec::new(),
             youtube_proxy: String::new(),
+            steam_profile: String::new(),
+            default_alignment: default_alignment(),
             playlist_change_on_start: false,
             hide_foldered_in_all: false,
+            hide_we_presets: false,
             active_playlist_id: None,
             monitor_playlists: BTreeMap::new(),
             oled_care: OledCare::default(),
+            day_playlists: DayPlaylists::default(),
             music: MusicWallpaperConfig::default(),
         }
     }
@@ -1061,14 +1179,42 @@ impl AppSettings {
         (eff_vol, eff_muted)
     }
 
-    /// Returns the saved per-wallpaper alignment & playback speed override (default `cover`, `1.0`).
+    /// Whether `other` differs in nothing but the master volume and mute.
+    #[must_use]
+    pub fn same_but_for_sound(&self, other: &Self) -> bool {
+        let other = Self {
+            master_volume: self.master_volume,
+            muted: self.muted,
+            ..other.clone()
+        };
+        *self == other
+    }
+
+    /// Returns the saved per-wallpaper alignment & playback speed override (default
+    /// [`Self::default_alignment`] for pictures and videos, else `cover`, and `1.0`).
     #[must_use]
     pub fn display_override_for_path(&self, wallpaper_path: &Path) -> WallpaperDisplayOverride {
         let key = normalize_wallpaper_key(wallpaper_path);
         self.wallpaper_display
             .get(&key)
             .cloned()
-            .unwrap_or_default()
+            .unwrap_or_else(|| WallpaperDisplayOverride {
+                alignment: self.alignment_without_own(wallpaper_path),
+                ..WallpaperDisplayOverride::default()
+            })
+    }
+
+    fn alignment_without_own(&self, wallpaper: &Path) -> String {
+        // The project is only read by those who have changed the setting.
+        let chosen = self.default_alignment != default_alignment()
+            && (crate::is_supported_media_wallpaper_file(wallpaper)
+                || crate::WallpaperProject::load_or_infer_from_dir(wallpaper)
+                    .is_some_and(|p| p.wallpaper_type() == crate::WallpaperType::Video));
+        if chosen {
+            self.default_alignment.clone()
+        } else {
+            default_alignment()
+        }
     }
 
     /// Returns the saved per-wallpaper display override only if the user explicitly configured one.
@@ -1172,6 +1318,15 @@ impl AppSettings {
         count
     }
 
+    /// The playlist or library folder with this id: either can be rotated through.
+    #[must_use]
+    pub fn wallpaper_list(&self, id: &str) -> Option<&NamedPlaylist> {
+        self.playlists
+            .iter()
+            .chain(&self.library_folders)
+            .find(|list| list.id == id)
+    }
+
     /// Sets or clears a per-display playlist and interval override (#78).
     pub fn set_monitor_playlist(
         &mut self,
@@ -1190,7 +1345,7 @@ impl AppSettings {
         if let Some(ref pid) = config.playlist_id
             && pid != MONITOR_PLAYLIST_OFF
             && pid != MONITOR_PLAYLIST_ALL
-            && !self.playlists.iter().any(|p| &p.id == pid)
+            && self.wallpaper_list(pid).is_none()
         {
             config.playlist_id = None;
         }
@@ -1228,14 +1383,19 @@ impl AppSettings {
 
     /// Clamps numeric fields and normalizes quality/shadow strings into valid ranges.
     pub fn sanitize(&mut self) {
+        self.default_alignment = normalize_alignment(&self.default_alignment);
         let language = self.language.trim().to_ascii_lowercase();
         self.language = match language.as_str() {
             "auto" => "auto".to_string(),
             "zh-cn" | "zh_cn" | "zh" | "zh-hans" => "zh-CN".to_string(),
+            "zh-tw" | "zh_tw" | "zh-hant" | "zh_hant" | "zh-hk" | "zh-mo" => "zh-TW".to_string(),
             "tr" | "tr-tr" | "tr_tr" => "tr".to_string(),
             value if value.split(['-', '_']).next() == Some("es") => "es".to_string(),
+            value if value.split(['-', '_']).next() == Some("pt") => "pt-BR".to_string(),
+            value if value.split(['-', '_']).next() == Some("vi") => "vi".to_string(),
             "ar" | "ar-sa" | "ar_sa" | "ar-eg" => "ar".to_string(),
             value if value.split(['-', '_']).next() == Some("fa") => "fa".to_string(),
+            value if value.split(['-', '_']).next() == Some("fr") => "fr".to_string(),
             "ru" | "ru-ru" | "ru_ru" => "ru".to_string(),
             _ => "en".to_string(),
         };
@@ -1281,18 +1441,19 @@ impl AppSettings {
         sanitize_lists(&mut self.playlists);
         sanitize_lists(&mut self.library_folders);
         let mut seen_keys = std::collections::HashSet::new();
-        let playlists = &self.playlists;
+        let lists = [&self.playlists, &self.library_folders];
         self.shortcuts.retain(|shortcut| {
             // Two ways of writing the same keys count as one.
             parse_shortcut(&shortcut.keys)
                 .is_some_and(|k| seen_keys.insert((k.ctrl, k.alt, k.shift, k.key)))
                 && shortcut.playlist_id.as_deref().is_none_or(|id| {
-                    id == MONITOR_PLAYLIST_ALL || playlists.iter().any(|p| p.id == id)
+                    matches!(id, MONITOR_PLAYLIST_ALL | SHORTCUT_PAUSE | SHORTCUT_MUTE)
+                        || lists.iter().any(|l| l.iter().any(|p| p.id == id))
                 })
         });
         self.shortcuts.truncate(MAX_SHORTCUTS);
         if let Some(ref active_id) = self.active_playlist_id
-            && !self.playlists.iter().any(|p| &p.id == active_id)
+            && self.wallpaper_list(active_id).is_none()
         {
             self.active_playlist_id = None;
         }
@@ -1326,6 +1487,18 @@ impl AppSettings {
             !cfg.is_inherit_all()
         });
         self.oled_care.max_minutes = self.oled_care.max_minutes.clamp(5, 1440);
+        let mut times = std::mem::take(&mut self.day_playlists.times);
+        times.retain(|t| {
+            t.minute < 1440
+                && (matches!(
+                    t.playlist_id.as_str(),
+                    MONITOR_PLAYLIST_ALL | PLAYLIST_FAVORITES
+                ) || self.wallpaper_list(&t.playlist_id).is_some())
+        });
+        times.sort_by_key(|t| t.minute);
+        times.dedup_by_key(|t| t.minute);
+        times.truncate(48);
+        self.day_playlists.times = times;
         let dm = self.default_monitor.trim().to_string();
         self.default_monitor = if dm.is_empty() {
             "default".to_string()
@@ -1557,6 +1730,7 @@ mod tests {
             ..AppSettings::default()
         };
         cfg.set_monitor_wallpaper(r"\\.\DISPLAY1", PathBuf::from(r"C:\Wallpapers\cat"));
+        cfg.music.background_wallpaper_path = Some("My wallpapers/Waves".into());
         cfg.monitors
             .get_mut(r"\\.\DISPLAY1")
             .unwrap()
@@ -1576,6 +1750,20 @@ mod tests {
         );
 
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn only_volume_and_mute_reach_a_running_wallpaper() {
+        let before = AppSettings::default();
+        let mut after = AppSettings {
+            master_volume: 10,
+            muted: true,
+            ..before.clone()
+        };
+        assert!(after.same_but_for_sound(&before));
+        // Workers read the other sound settings when they start.
+        after.mute_on_other_audio = !before.mute_on_other_audio;
+        assert!(!after.same_but_for_sound(&before));
     }
 
     #[test]
@@ -1693,6 +1881,16 @@ mod tests {
         let roundtrip: AppSettings = serde_json::from_str(&cfg.to_pretty_json().unwrap()).unwrap();
         assert_eq!(roundtrip.language, "zh-CN");
 
+        let mut tw_cfg = AppSettings {
+            language: "zh-tw".to_string(),
+            ..AppSettings::default()
+        };
+        tw_cfg.sanitize();
+        assert_eq!(tw_cfg.language, "zh-TW");
+        let tw_roundtrip: AppSettings =
+            serde_json::from_str(&tw_cfg.to_pretty_json().unwrap()).unwrap();
+        assert_eq!(tw_roundtrip.language, "zh-TW");
+
         let mut tr_cfg = AppSettings {
             language: "tr-TR".to_string(),
             ..AppSettings::default()
@@ -1712,6 +1910,18 @@ mod tests {
             assert_eq!(russian.language, "ru");
         }
 
+        for language in ["fr", "fr-FR", "fr_CH", "fr-CA"] {
+            let mut french = AppSettings {
+                language: language.to_string(),
+                ..AppSettings::default()
+            };
+            french.sanitize();
+            assert_eq!(french.language, "fr");
+            let roundtrip: AppSettings =
+                serde_json::from_str(&french.to_pretty_json().unwrap()).unwrap();
+            assert_eq!(roundtrip.language, "fr");
+        }
+
         for language in ["es", "es-ES", "es_CO", "es-MX"] {
             let mut spanish = AppSettings {
                 language: language.to_string(),
@@ -1722,6 +1932,18 @@ mod tests {
             let roundtrip: AppSettings =
                 serde_json::from_str(&spanish.to_pretty_json().unwrap()).unwrap();
             assert_eq!(roundtrip.language, "es");
+        }
+
+        for language in ["pt", "pt-BR", "pt_BR", "pt-PT"] {
+            let mut portuguese = AppSettings {
+                language: language.to_string(),
+                ..AppSettings::default()
+            };
+            portuguese.sanitize();
+            assert_eq!(portuguese.language, "pt-BR");
+            let roundtrip: AppSettings =
+                serde_json::from_str(&portuguese.to_pretty_json().unwrap()).unwrap();
+            assert_eq!(roundtrip.language, "pt-BR");
         }
 
         for language in ["fa", "fa-IR", "fa_IR"] {
@@ -1899,6 +2121,7 @@ mod tests {
                 visualizer_style: "WAVEFORM".to_string(),
                 backdrop_style: "unknown".to_string(),
                 background_path: Some("test.png".into()),
+                background_wallpaper_path: None,
                 background_blur: 255,
                 background_brightness: 200,
                 background_opacity: 120,
@@ -1906,6 +2129,7 @@ mod tests {
                 show_track_info: false,
                 show_progress: true,
                 exclude_browsers: true,
+                fetch_hd_covers: true,
                 show_controls: false,
             },
             ..AppSettings::default()
@@ -1918,6 +2142,26 @@ mod tests {
         assert_eq!(cfg.music.background_blur, 24);
         assert_eq!(cfg.music.background_brightness, 150);
         assert_eq!(cfg.music.background_opacity, 100);
+    }
+
+    #[test]
+    fn music_config_keeps_a_wallpaper_background_exclusive() {
+        let mut music = MusicWallpaperConfig {
+            background_path: Some("cover.png".into()),
+            background_wallpaper_path: Some("live-scene".into()),
+            ..MusicWallpaperConfig::default()
+        };
+        music.sanitize();
+        assert_eq!(music.background_path, None);
+        assert_eq!(
+            music.background_wallpaper_path.as_deref(),
+            Some("live-scene")
+        );
+        music.background_wallpaper_path = Some("  ".into());
+        music.background_path = Some("cover.png".into());
+        music.sanitize();
+        assert_eq!(music.background_wallpaper_path, None);
+        assert_eq!(music.background_path.as_deref(), Some("cover.png"));
     }
 
     #[test]
@@ -2035,6 +2279,59 @@ mod tests {
     }
 
     #[test]
+    fn playlists_follow_the_time_of_day() {
+        let at = |minute, id: &str| PlaylistTime {
+            minute,
+            playlist_id: id.into(),
+        };
+        let mut settings = AppSettings::default();
+        settings.day_playlists.enabled = true;
+        settings.day_playlists.times = vec![
+            at(1380, MONITOR_PLAYLIST_ALL),
+            at(420, PLAYLIST_FAVORITES),
+            at(600, "deleted"),
+            at(1440, MONITOR_PLAYLIST_ALL),
+        ];
+        settings.sanitize();
+        let day = &mut settings.day_playlists;
+        assert_eq!(day.times.len(), 2);
+
+        // At three in the night, the list of yesterday evening. Once: then the user may pick.
+        assert_eq!(day.take_due(10, 180).as_deref(), Some(MONITOR_PLAYLIST_ALL));
+        assert_eq!(day.take_due(10, 419), None);
+        assert_eq!(day.take_due(10, 420).as_deref(), Some(PLAYLIST_FAVORITES));
+        assert_eq!(day.take_due(10, 1379), None);
+        // Asleep over the evening, and the whole next day.
+        assert_eq!(day.take_due(11, 60).as_deref(), Some(MONITOR_PLAYLIST_ALL));
+        assert_eq!(day.take_due(12, 500).as_deref(), Some(PLAYLIST_FAVORITES));
+        // Another list for the time it is now counts at once, one for another time does not.
+        day.times[1] = at(1300, PLAYLIST_FAVORITES);
+        assert_eq!(day.take_due(12, 501), None);
+        day.times[0] = at(420, MONITOR_PLAYLIST_ALL);
+        assert_eq!(day.take_due(12, 502).as_deref(), Some(MONITOR_PLAYLIST_ALL));
+        day.enabled = false;
+        assert_eq!(day.take_due(13, 1301), None);
+    }
+
+    #[test]
+    fn days_are_counted_over_months_and_leap_years() {
+        for ((y, m, d), (y2, m2, d2)) in [
+            ((2026, 12, 31), (2027, 1, 1)),
+            ((2027, 2, 28), (2027, 3, 1)),
+            ((2028, 2, 28), (2028, 2, 29)),
+            ((2028, 2, 29), (2028, 3, 1)),
+            ((2027, 4, 30), (2027, 5, 1)),
+        ] {
+            assert_eq!(
+                day_number(y2, m2, d2) - day_number(y, m, d),
+                1,
+                "{y}-{m}-{d}"
+            );
+        }
+        assert_eq!(day_number(2028, 1, 1) - day_number(2027, 1, 1), 365);
+    }
+
+    #[test]
     fn shortcuts_without_a_use_are_dropped() {
         let shortcut = |keys: &str, playlist: Option<&str>| Shortcut {
             keys: keys.into(),
@@ -2047,6 +2344,13 @@ mod tests {
                 name: "A".into(),
                 items: Vec::new(),
             }],
+            // A folder is as good as a playlist.
+            library_folders: vec![NamedPlaylist {
+                id: "folder".into(),
+                name: "F".into(),
+                items: Vec::new(),
+            }],
+            active_playlist_id: Some("folder".into()),
             shortcuts: vec![
                 shortcut("Ctrl+Down", Some("a")),
                 shortcut("Ctrl+Down", None),
@@ -2054,11 +2358,52 @@ mod tests {
                 shortcut("Ctrl+Left", Some(MONITOR_PLAYLIST_ALL)),
                 shortcut("Ctrl+C", None),
                 shortcut("Ctrl+Right", None),
+                shortcut("Ctrl+F8", Some("folder")),
+                shortcut("Ctrl+F9", Some(SHORTCUT_PAUSE)),
+                shortcut("Ctrl+F10", Some(SHORTCUT_MUTE)),
             ],
             ..AppSettings::default()
         };
         settings.sanitize();
+        assert_eq!(settings.active_playlist_id.as_deref(), Some("folder"));
         let kept: Vec<&str> = settings.shortcuts.iter().map(|s| s.keys.as_str()).collect();
-        assert_eq!(kept, ["Ctrl+Down", "Ctrl+Left", "Ctrl+Right"]);
+        assert_eq!(
+            kept,
+            [
+                "Ctrl+Down",
+                "Ctrl+Left",
+                "Ctrl+Right",
+                "Ctrl+F8",
+                "Ctrl+F9",
+                "Ctrl+F10"
+            ]
+        );
+    }
+
+    #[test]
+    fn pictures_and_videos_take_the_chosen_alignment_unless_they_have_their_own() {
+        let dir = std::env::temp_dir().join(format!("frame-align-{}", std::process::id()));
+        for (name, project) in [
+            ("film", r#"{"type":"video","file":"a.mp4"}"#),
+            ("scene", r#"{"type":"scene","file":"scene.json"}"#),
+        ] {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+            std::fs::write(dir.join(name).join("project.json"), project).unwrap();
+        }
+        let picture = dir.join("p.jpg");
+        std::fs::write(&picture, "").unwrap();
+        let mut s = AppSettings::default();
+        let of = |s: &AppSettings, path: &Path| s.display_override_for_path(path).alignment;
+        assert_eq!(of(&s, &picture), "cover");
+        s.default_alignment = "contain".into();
+        assert_eq!(of(&s, &picture), "contain");
+        assert_eq!(of(&s, &dir.join("film")), "contain");
+        assert_eq!(of(&s, &dir.join("scene")), "cover");
+        s.set_display_override_for_path(&picture, "stretch", 1.0);
+        assert_eq!(of(&s, &picture), "stretch");
+        s.default_alignment = "nonsense".into();
+        s.sanitize();
+        assert_eq!(s.default_alignment, "cover");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

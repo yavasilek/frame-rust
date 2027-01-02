@@ -118,19 +118,19 @@ jobs:
       - name: Upload release assets to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          name: frame-rust ${{ env.RELEASE_TAG }}
           tag_name: ${{ env.RELEASE_TAG }}
+          name: frame-rust ${{ env.RELEASE_TAG }}
           target_commitish: ${{ github.sha }}
           files: |
             dist/frame-rust-*-win64-setup.msi
             dist/frame-rust-*-win64-portable.zip
             dist/SHA256SUMS.txt
           body: |
-            Независимый форк frame-rust. Русский язык по умолчанию; обновления Windows из yavasilek/frame-rust.
+            Независимый форк frame-rust. Русский язык по умолчанию; проверяемые обновления Windows из yavasilek/frame-rust.
             Сборка без Authenticode-подписи; SHA-256 приложен.
             Оригинал: https://github.com/aliumutidiz/frame-rust (GPL-3.0-only).
           # 3.2.0 is checked by hand before it is offered to the in-app updater.
-          prerelease: ${{ env.RELEASE_TAG == 'v3.6.0' }}
+          prerelease: ${{ env.RELEASE_TAG == 'v3.9.1' }}
 
   build-linux-release:
     name: Build Linux .deb
@@ -185,7 +185,51 @@ jobs:
             dist/*.deb
             dist/SHA256SUMS-linux.txt
           fail_on_unmatched_files: true
-          prerelease: ${{ env.RELEASE_TAG == 'v3.6.0' }}
+          prerelease: ${{ env.RELEASE_TAG == 'v3.9.1' }}
+
+  build-flatpak-release:
+    name: Build Linux Flatpak
+    needs: build-windows-release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # add files to the release
+      id-token: write # sign the provenance attestation
+      attestations: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check that the tag matches the workspace version
+        env:
+          TAG: ${{ env.RELEASE_TAG }}
+        run: linux/packaging/check-release-tag.sh "$TAG"
+
+      - name: Build and check the Flatpak
+        id: flatpak
+        uses: ./.github/actions/build-flatpak
+
+      - name: Write Flatpak checksum
+        working-directory: dist
+        env:
+          BUNDLE: ${{ steps.flatpak.outputs.bundle }}
+        run: sha256sum -- "$BUNDLE" > SHA256SUMS-flatpak.txt
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/${{ steps.flatpak.outputs.bundle }}
+
+      - name: Upload release assets to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          files: |
+            dist/${{ steps.flatpak.outputs.bundle }}
+            dist/SHA256SUMS-flatpak.txt
+          fail_on_unmatched_files: true
+          prerelease: ${{ env.RELEASE_TAG == 'v3.9.1' }}
 
   build-arch-release:
     name: Build Arch Linux package
@@ -230,4 +274,49 @@ jobs:
             dist/frame-rust-git-*.pkg.tar.zst
             dist/SHA256SUMS-arch.txt
           fail_on_unmatched_files: true
-          prerelease: ${{ env.RELEASE_TAG == 'v3.6.0' }}
+          prerelease: ${{ env.RELEASE_TAG == 'v3.9.1' }}
+
+  build-fedora-release:
+    name: Build Fedora .rpm
+    needs: build-windows-release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # add files to the release
+      id-token: write # sign the provenance attestation
+      attestations: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check that the tag matches the workspace version
+        env:
+          TAG: ${{ env.RELEASE_TAG }}
+        run: linux/packaging/check-release-tag.sh "$TAG"
+
+      # The Fedora releases are set in linux/packaging/rpm/releases.sh.
+      - name: Build the .rpm
+        run: linux/packaging/build-rpm-in-container.sh --out dist
+
+      - name: Install, check and remove the .rpm on the supported Fedora releases
+        run: linux/packaging/test-rpm-in-containers.sh dist/frame-rust-*.x86_64.rpm
+
+      - name: Write checksums
+        working-directory: dist
+        run: sha256sum -- frame-rust-*.x86_64.rpm > SHA256SUMS-fedora.txt
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/frame-rust-*.x86_64.rpm
+
+      - name: Upload release assets to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          files: |
+            dist/frame-rust-*.x86_64.rpm
+            dist/SHA256SUMS-fedora.txt
+          fail_on_unmatched_files: true
+          prerelease: ${{ env.RELEASE_TAG == 'v3.9.1' }}
