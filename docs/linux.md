@@ -39,7 +39,7 @@ display that has its own wallpaper.
 | Global shortcuts | Through the desktop portal; GNOME 48 or newer |
 | Media information for visualisers | Through MPRIS, without album art |
 | Volume slider of web wallpapers | No effect (the same as on Windows) |
-| Packages | `.deb`, Arch `.pkg.tar.zst` from the Arch release workflow, Arch `PKGBUILD` for local builds |
+| Packages | Experimental Flatpak, `.deb`, Fedora `.rpm`, Arch `.pkg.tar.zst` from the Arch release workflow, Arch `PKGBUILD` for local builds |
 | Tested desktops | GNOME 50 mainly; GNOME 51 in a virtual machine; Hyprland basics only |
 
 ## Ubuntu dependencies
@@ -73,6 +73,19 @@ Install the Vulkan driver for your GPU (for example, `vulkan-intel` for Intel,
 `vulkan-radeon` for AMD, or the appropriate NVIDIA driver). For CI or a
 machine without a render device, install `vulkan-swrast` and use Mesa's
 Lavapipe ICD. Neither X11 nor a Wayland compositor is required for headless rendering.
+
+## Fedora dependencies
+
+Install the build tools and headers, then what the tests need:
+
+```sh
+sudo dnf5 install cargo rust gcc gcc-c++ make pkgconf-pkg-config alsa-lib-devel wayland-devel \
+  webkit2gtk4.1-devel gtk3-devel
+sudo dnf5 install vulkan-loader mesa-vulkan-drivers dejavu-sans-fonts dbus-daemon
+```
+
+Rust 1.85 or newer is needed; rustup works too. Running also needs `mpv-libs` for video. The
+[RPM spec](../linux/packaging/rpm/frame-rust.spec) lists the full build and runtime dependencies.
 
 ## Build and test
 
@@ -199,6 +212,11 @@ image file that shows no picture at all (damaged, audio only, or a format
 `libmpv` cannot decode) is an error: the worker exits with status 1 without
 signalling the event.
 
+With `--live-changes` a worker reads its volume and mute from stdin while it
+runs, one line of JSON per change, such as
+`{"sound":{"volume":40,"muted":false}}`. It skips lines that it does not know.
+The manager uses this for wallpapers that it starts with sound.
+
 Animated WebP is shown through the web view, because `libmpv` cannot decode it.
 It therefore needs WebKitGTK and uses more memory than other media, ignores
 `--speed` and `--fps`, and keeps a copy of the file under
@@ -266,8 +284,24 @@ the checked-out commit in a disposable Arch environment.
 ```sh
 linux/packaging/build-arch-in-container.sh  # dist/frame-rust-git-*.pkg.tar.zst
 linux/packaging/build-deb.sh                # dist/frame-rust_<version>_amd64.deb
+linux/packaging/build-rpm-in-container.sh   # dist/frame-rust-<version>-1.fc44.x86_64.rpm and .src.rpm
 linux/packaging/build-appimage.sh           # AppDir, plus an AppImage if appimagetool is installed
+linux/packaging/build-flatpak.sh            # dist/frame-rust-<version>-x86_64.flatpak
 ```
+
+For the experimental Linux bundle, follow the [Flatpak setup guide](linux/FLATPAK.md).
+
+The Fedora container builder packages the working tree: tracked files as they are, plus new files
+in `linux/packaging`. On Fedora, `linux/packaging/build-rpm.sh` does the same without a container
+and needs `rpm-build`, `git` and the `BuildRequires` of the
+[RPM spec](../linux/packaging/rpm/frame-rust.spec). The Fedora release to build on and those to
+test are set in [`rpm/releases.sh`](../linux/packaging/rpm/releases.sh). To test a built package:
+
+```sh
+linux/packaging/test-rpm-in-containers.sh dist/frame-rust-*.x86_64.rpm
+```
+
+The Cargo build downloads the locked crates, so it needs network access.
 
 `--profile dev` builds a quick unoptimized package for testing. The `.deb`
 installs both programs in `/usr/lib/frame-rust/` with links in `/usr/bin`, the
@@ -295,10 +329,11 @@ On every push and pull request to `main`, `.github/workflows/ci.yml` runs:
 | Windows fmt + clippy + test | unchanged |
 | Linux fmt + clippy + test | `cargo xtask ci`, `shellcheck` on the Linux scripts, the D-Bus tests against mock services |
 | Linux .deb build + install test | builds the `.deb` on Ubuntu 24.04, then in clean 24.04 and 26.04 containers installs it without recommended packages, checks it and removes it |
+| Fedora RPM build + install test | builds the `.rpm` in a Fedora 44 container, then in clean Fedora 44 and 45 containers checks installation, wallpaper rendering and removal |
 | Arch Linux package build + install test | builds the `.pkg.tar.zst` in an Arch container, then checks installation, wallpaper rendering and removal in a clean Arch container |
 
 The packaging jobs keep the Debian package as the `frame-rust-deb` workflow
-artifact and the Arch package as `frame-rust-arch` for seven days, so reviewers
+artifact, the Fedora package as `frame-rust-fedora` and the Arch package as `frame-rust-arch` for seven days, so reviewers
 can try a pull request without building it. To run the packaging checks locally
 with Podman, use the following commands with an empty `dist` directory. If it
 contains older packages, pass the exact new archive path to each test.
@@ -306,6 +341,8 @@ contains older packages, pass the exact new archive path to each test.
 ```sh
 linux/packaging/build-deb.sh
 CONTAINER_ENGINE=podman linux/packaging/test-deb-in-containers.sh dist/*.deb
+CONTAINER_ENGINE=podman linux/packaging/build-rpm-in-container.sh
+CONTAINER_ENGINE=podman linux/packaging/test-rpm-in-containers.sh dist/frame-rust-*.x86_64.rpm
 CONTAINER_ENGINE=podman linux/packaging/build-arch-in-container.sh
 CONTAINER_ENGINE=podman linux/packaging/test-arch-in-container.sh dist/frame-rust-git-*.pkg.tar.zst
 ```
@@ -315,11 +352,11 @@ only passes for a package built on 24.04.
 
 To release, set the version in `Cargo.toml`, commit, and push the tag `v<version>`.
 `.github/workflows/release.yml` builds the Windows files and creates the release. When that
-succeeds, the Debian and Arch jobs check that the tag matches the workspace version, build and
-test their respective packages, attest them and attach them to the release. Each has its own
-checksum file, `SHA256SUMS-linux.txt` for Debian and `SHA256SUMS-arch.txt` for Arch.
-`SHA256SUMS.txt` stays as the Windows job wrote it, because the Windows updater reads it.
-If either Linux job fails, rerun the failed job.
+succeeds, the Debian, Fedora and Arch jobs check that the tag matches the workspace version, build
+and test their respective packages, attest them and attach them to the release. Each has its own
+checksum file, `SHA256SUMS-linux.txt` for Debian, `SHA256SUMS-fedora.txt` for Fedora and
+`SHA256SUMS-arch.txt` for Arch. `SHA256SUMS.txt` stays as the Windows job wrote it, because the
+Windows updater reads it. If a Linux job fails, rerun the failed job.
 
 No AppImage is released: `build-appimage.sh` does not bundle WebKitGTK or libmpv, so the image
 does not start on a system without them.
@@ -408,6 +445,8 @@ and live scale changes have not been verified on Hyprland.
   compositor IPC sockets to detect visible fullscreen and explicitly maximized windows per output.
   Without Hyprland IPC, auto-pause detects only a focused fullscreen window through foreign-toplevel.
   Hyprland support is experimental; see the verification coverage above.
+- Hyprland animates a new wallpaper into view with its own layer animation. The replaced one stays
+  behind it for 0.7 s and then closes invisibly. **Smooth transition** changes nothing there.
 - Native scene, Live2D and Music input is sampled by the worker. Focus loss clears queued button
   states, so a very quick tap followed by leaving the wallpaper before the next poll can be missed.
 - Linux text rendering uses scene fonts or common system fallback fonts.

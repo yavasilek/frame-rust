@@ -7,7 +7,7 @@ cargo build --release -p frame-ui -p frame-tools
 .\target\release\frame-ui.exe
 ```
 
-**Linux**, with stable Rust (packages for Ubuntu. See [Linux build instructions](linux.md) for Arch and other systems).
+**Linux**, with stable Rust (packages for Ubuntu. See [Linux build instructions](linux.md) for Arch, Fedora and other systems).
 
 ```sh
 sudo apt install build-essential pkg-config libasound2-dev libwayland-dev libwebkit2gtk-4.1-dev libgtk-3-dev libmpv2

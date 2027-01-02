@@ -1,6 +1,6 @@
 # shellcheck shell=bash
-# Shared by build-deb.sh and build-appimage.sh: build the two programs and lay them out under a
-# `usr/` tree. Source it; do not run it.
+# Shared by build-deb.sh, build-appimage.sh and rpm/frame-rust.spec: build the two programs and
+# lay them out under a `usr/` tree. Source it; do not run it.
 #
 # Environment:
 #   CARGO_TARGET_DIR   cargo target directory (default: <repo>/target)

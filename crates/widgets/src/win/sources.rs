@@ -9,8 +9,9 @@ use frame_audio::{
 };
 use windows::Win32::Foundation::FILETIME;
 use windows::Win32::Globalization::{
-    GetLocaleInfoEx, LOCALE_S1159, LOCALE_S2359, LOCALE_SABBREVDAYNAME1, LOCALE_SABBREVMONTHNAME1,
-    LOCALE_SDAYNAME1, LOCALE_SMONTHNAME1, LOCALE_SNAME, LOCALE_SSHORTESTDAYNAME1,
+    GetLocaleInfoEx, LOCALE_RETURN_GENITIVE_NAMES, LOCALE_S1159, LOCALE_S2359,
+    LOCALE_SABBREVDAYNAME1, LOCALE_SABBREVMONTHNAME1, LOCALE_SDAYNAME1, LOCALE_SMONTHNAME1,
+    LOCALE_SNAME, LOCALE_SSHORTESTDAYNAME1,
 };
 use windows::Win32::NetworkManagement::IpHelper::{
     FreeMibTable, GetIfTable2, IF_TYPE_SOFTWARE_LOOPBACK, MIB_IF_TABLE2,
@@ -56,16 +57,23 @@ pub fn names(language: &str) -> Names {
     let first = |tag: &str| tag.split(['-', '_']).next().unwrap_or("").to_lowercase();
     // The user's own region of the same language stays: British days are not American ones.
     let own = language.is_empty() || first(&user_language()) == first(language);
-    let locale = (!own).then_some(match first(language).as_str() {
-        "tr" => "tr-TR",
-        "es" => "es-ES",
-        "ru" => "ru-RU",
-        "zh" => "zh-CN",
-        "ar" => "ar-SA",
-        "fa" => "fa-IR",
-        // As the words are for a language the app does not have.
-        _ => "en-US",
-    });
+    let locale = if language.eq_ignore_ascii_case("zh-TW") {
+        Some("zh-TW")
+    } else {
+        (!own).then_some(match first(language).as_str() {
+            "tr" => "tr-TR",
+            "es" => "es-ES",
+            "fr" => "fr-FR",
+            "pt" => "pt-BR",
+            "vi" => "vi-VN",
+            "ru" => "ru-RU",
+            "zh" => "zh-CN",
+            "ar" => "ar-SA",
+            "fa" => "fa-IR",
+            // As the words are for a language the app does not have.
+            _ => "en-US",
+        })
+    };
     let mut names = Names::default();
     let fill = |slot: &mut String, kind: u32| {
         if let Some(text) = locale_text(locale, kind) {
@@ -74,6 +82,12 @@ pub fn names(language: &str) -> Names {
     };
     for (i, slot) in names.months.iter_mut().enumerate() {
         fill(slot, LOCALE_SMONTHNAME1 + i as u32);
+    }
+    for (i, slot) in names.months_in_dates.iter_mut().enumerate() {
+        fill(
+            slot,
+            (LOCALE_SMONTHNAME1 + i as u32) | LOCALE_RETURN_GENITIVE_NAMES,
+        );
     }
     for (i, slot) in names.short_months.iter_mut().enumerate() {
         fill(slot, LOCALE_SABBREVMONTHNAME1 + i as u32);
@@ -588,12 +602,22 @@ mod tests {
             ("en", "Monday", "December"),
             ("tr", "Pazartesi", "Aralık"),
             ("es", "lunes", "diciembre"),
+            ("fr", "lundi", "décembre"),
             ("ru", "понедельник", "декабрь"),
             ("zh-CN", "星期一", "十二月"),
         ] {
             let names = names(language);
             assert_eq!(names.days[0].to_lowercase(), monday.to_lowercase());
             assert_eq!(names.months[11].to_lowercase(), december.to_lowercase());
+            let in_date = if language == "ru" {
+                "декабря"
+            } else {
+                december
+            };
+            assert_eq!(
+                names.months_in_dates[11].to_lowercase(),
+                in_date.to_lowercase()
+            );
         }
         for language in ["ar", "fa"] {
             assert!(!names(language).days[0].is_ascii(), "{language}");

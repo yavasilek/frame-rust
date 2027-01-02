@@ -1,7 +1,7 @@
 //! The words built-in widgets show, in the app's languages: `{word.memory}`.
 
-/// Key, then English, Turkish, Spanish, Russian, Chinese, Arabic and Persian.
-const WORDS: &[(&str, [&str; 7])] = &[
+/// Key, then English, Turkish, Spanish, Russian, Chinese, Arabic, Persian and French.
+const WORDS: &[(&str, [&str; 8])] = &[
     (
         "processor",
         [
@@ -12,6 +12,7 @@ const WORDS: &[(&str, [&str; 7])] = &[
             "处理器",
             "المعالج",
             "پردازنده",
+            "Processeur",
         ],
     ),
     (
@@ -24,6 +25,7 @@ const WORDS: &[(&str, [&str; 7])] = &[
             "内存",
             "الذاكرة",
             "حافظه",
+            "Mémoire",
         ],
     ),
     (
@@ -36,23 +38,60 @@ const WORDS: &[(&str, [&str; 7])] = &[
             "显卡",
             "الرسومات",
             "گرافیک",
+            "Graphismes",
         ],
     ),
     (
         "disk",
-        ["Disk", "Disk", "Disco", "Диск", "磁盘", "القرص", "دیسک"],
+        [
+            "Disk",
+            "Disk",
+            "Disco",
+            "Диск",
+            "磁盘",
+            "القرص",
+            "دیسک",
+            "Disque",
+        ],
     ),
     (
         "free",
-        ["free", "boş", "libre", "свободно", "可用", "متاح", "آزاد"],
+        [
+            "free",
+            "boş",
+            "libre",
+            "свободно",
+            "可用",
+            "متاح",
+            "آزاد",
+            "libre",
+        ],
     ),
     (
         "used",
-        ["used", "dolu", "usado", "занято", "已用", "مستخدم", "پر"],
+        [
+            "used",
+            "dolu",
+            "usado",
+            "занято",
+            "已用",
+            "مستخدم",
+            "پر",
+            "utilisé",
+        ],
     ),
     (
         "network",
-        ["Network", "Ağ", "Red", "Сеть", "网络", "الشبكة", "شبکه"],
+        [
+            "Network",
+            "Ağ",
+            "Red",
+            "Сеть",
+            "网络",
+            "الشبكة",
+            "شبکه",
+            "Réseau",
+        ],
     ),
     (
         "download",
@@ -64,6 +103,7 @@ const WORDS: &[(&str, [&str; 7])] = &[
             "下载",
             "تنزيل",
             "دانلود",
+            "Réception",
         ],
     ),
     (
@@ -76,6 +116,7 @@ const WORDS: &[(&str, [&str; 7])] = &[
             "上传",
             "رفع",
             "آپلود",
+            "Envoi",
         ],
     ),
     (
@@ -88,6 +129,7 @@ const WORDS: &[(&str, [&str; 7])] = &[
             "电池",
             "البطارية",
             "باتری",
+            "Batterie",
         ],
     ),
     (
@@ -100,6 +142,7 @@ const WORDS: &[(&str, [&str; 7])] = &[
             "充电中",
             "قيد الشحن",
             "در حال شارژ",
+            "En charge",
         ],
     ),
     (
@@ -112,6 +155,7 @@ const WORDS: &[(&str, [&str; 7])] = &[
             "无电池",
             "لا بطارية",
             "بدون باتری",
+            "Sans batterie",
         ],
     ),
     (
@@ -124,6 +168,7 @@ const WORDS: &[(&str, [&str; 7])] = &[
             "已运行",
             "مدة التشغيل",
             "مدت روشن بودن",
+            "Allumé depuis",
         ],
     ),
     (
@@ -136,6 +181,7 @@ const WORDS: &[(&str, [&str; 7])] = &[
             "没有播放",
             "لا شيء يعمل",
             "چیزی پخش نمی‌شود",
+            "Rien en lecture",
         ],
     ),
     (
@@ -148,6 +194,7 @@ const WORDS: &[(&str, [&str; 7])] = &[
             "播放中",
             "قيد التشغيل",
             "در حال پخش",
+            "En lecture",
         ],
     ),
     (
@@ -160,12 +207,25 @@ const WORDS: &[(&str, [&str; 7])] = &[
             "已暂停",
             "متوقف",
             "مکث",
+            "En pause",
         ],
     ),
-    ("days", ["days", "gün", "días", "дней", "天", "يوم", "روز"]),
+    (
+        "days",
+        ["days", "gün", "días", "дней", "天", "يوم", "روز", "jours"],
+    ),
     (
         "hours",
-        ["hours", "saat", "horas", "часов", "小时", "ساعة", "ساعت"],
+        [
+            "hours",
+            "saat",
+            "horas",
+            "часов",
+            "小时",
+            "ساعة",
+            "ساعت",
+            "heures",
+        ],
     ),
     (
         "minutes",
@@ -177,11 +237,21 @@ const WORDS: &[(&str, [&str; 7])] = &[
             "分钟",
             "دقيقة",
             "دقیقه",
+            "minutes",
         ],
     ),
     (
         "today",
-        ["Today", "Bugün", "Hoy", "Сегодня", "今天", "اليوم", "امروز"],
+        [
+            "Today",
+            "Bugün",
+            "Hoy",
+            "Сегодня",
+            "今天",
+            "اليوم",
+            "امروز",
+            "Aujourd’hui",
+        ],
     ),
     (
         "week",
@@ -193,20 +263,33 @@ const WORDS: &[(&str, [&str; 7])] = &[
             "本周",
             "الأسبوع",
             "هفته",
+            "Semaine",
         ],
     ),
     (
         "month",
-        ["Month", "Ay", "Mes", "Месяц", "本月", "الشهر", "ماه"],
+        [
+            "Month",
+            "Ay",
+            "Mes",
+            "Месяц",
+            "本月",
+            "الشهر",
+            "ماه",
+            "Mois",
+        ],
     ),
     (
         "year",
-        ["Year", "Yıl", "Año", "Год", "今年", "السنة", "سال"],
+        ["Year", "Yıl", "Año", "Год", "今年", "السنة", "سال", "Année"],
     ),
-    ("day", ["Day", "Gün", "Día", "День", "日", "يوم", "روز"]),
+    (
+        "day",
+        ["Day", "Gün", "Día", "День", "日", "يوم", "روز", "Jour"],
+    ),
     (
         "until",
-        ["until", "kaldı", "para", "до", "距离", "حتى", "تا"],
+        ["until", "kaldı", "para", "до", "距离", "حتى", "تا", "avant"],
     ),
     (
         "newYear",
@@ -218,6 +301,7 @@ const WORDS: &[(&str, [&str; 7])] = &[
             "新年",
             "رأس السنة",
             "سال نو",
+            "Nouvel An",
         ],
     ),
     (
@@ -230,6 +314,7 @@ const WORDS: &[(&str, [&str; 7])] = &[
             "体感",
             "المحسوسة",
             "احساس",
+            "Ressenti",
         ],
     ),
     (
@@ -242,11 +327,21 @@ const WORDS: &[(&str, [&str; 7])] = &[
             "湿度",
             "الرطوبة",
             "رطوبت",
+            "Humidité",
         ],
     ),
     (
         "wind",
-        ["Wind", "Rüzgâr", "Viento", "Ветер", "风速", "الرياح", "باد"],
+        [
+            "Wind",
+            "Rüzgâr",
+            "Viento",
+            "Ветер",
+            "风速",
+            "الرياح",
+            "باد",
+            "Vent",
+        ],
     ),
     (
         "sunrise",
@@ -258,6 +353,7 @@ const WORDS: &[(&str, [&str; 7])] = &[
             "日出",
             "الشروق",
             "طلوع",
+            "Lever du soleil",
         ],
     ),
     (
@@ -270,11 +366,12 @@ const WORDS: &[(&str, [&str; 7])] = &[
             "日落",
             "الغروب",
             "غروب",
+            "Coucher du soleil",
         ],
     ),
     (
         "moon",
-        ["Moon", "Ay", "Luna", "Луна", "月亮", "القمر", "ماه"],
+        ["Moon", "Ay", "Luna", "Луна", "月亮", "القمر", "ماه", "Lune"],
     ),
     (
         "total",
@@ -286,6 +383,7 @@ const WORDS: &[(&str, [&str; 7])] = &[
             "总计",
             "المجموع",
             "مجموع",
+            "Total",
         ],
     ),
     (
@@ -298,11 +396,21 @@ const WORDS: &[(&str, [&str; 7])] = &[
             "正在获取天气",
             "بانتظار الطقس",
             "در انتظار آب‌وهوا",
+            "En attente de la météo",
         ],
     ),
     (
         "clear",
-        ["Clear", "Açık", "Despejado", "Ясно", "晴", "صافٍ", "صاف"],
+        [
+            "Clear",
+            "Açık",
+            "Despejado",
+            "Ясно",
+            "晴",
+            "صافٍ",
+            "صاف",
+            "Dégagé",
+        ],
     ),
     (
         "partly",
@@ -314,6 +422,7 @@ const WORDS: &[(&str, [&str; 7])] = &[
             "多云",
             "غائم جزئيًا",
             "نیمه‌ابری",
+            "Partiellement nuageux",
         ],
     ),
     (
@@ -326,11 +435,21 @@ const WORDS: &[(&str, [&str; 7])] = &[
             "阴",
             "غائم",
             "ابری",
+            "Nuageux",
         ],
     ),
     (
         "fog",
-        ["Fog", "Sisli", "Niebla", "Туман", "雾", "ضباب", "مه"],
+        [
+            "Fog",
+            "Sisli",
+            "Niebla",
+            "Туман",
+            "雾",
+            "ضباب",
+            "مه",
+            "Brouillard",
+        ],
     ),
     (
         "drizzle",
@@ -342,15 +461,27 @@ const WORDS: &[(&str, [&str; 7])] = &[
             "毛毛雨",
             "رذاذ",
             "نم‌نم باران",
+            "Bruine",
         ],
     ),
     (
         "rain",
-        ["Rain", "Yağmurlu", "Lluvia", "Дождь", "雨", "مطر", "باران"],
+        [
+            "Rain",
+            "Yağmurlu",
+            "Lluvia",
+            "Дождь",
+            "雨",
+            "مطر",
+            "باران",
+            "Pluie",
+        ],
     ),
     (
         "snow",
-        ["Snow", "Karlı", "Nieve", "Снег", "雪", "ثلج", "برف"],
+        [
+            "Snow", "Karlı", "Nieve", "Снег", "雪", "ثلج", "برف", "Neige",
+        ],
     ),
     (
         "storm",
@@ -362,13 +493,160 @@ const WORDS: &[(&str, [&str; 7])] = &[
             "雷暴",
             "عاصفة رعدية",
             "رعدوبرق",
+            "Orage",
         ],
     ),
 ];
 
-/// `key` in `language` (`tr`, `zh-CN`, ...), English when the language is not one of the app's.
+/// Taiwan Traditional Chinese words for built-in widgets.
+const ZH_TW_WORDS: &[(&str, &str)] = &[
+    ("processor", "處理器"),
+    ("memory", "記憶體"),
+    ("graphics", "顯示卡"),
+    ("disk", "磁碟"),
+    ("free", "可用"),
+    ("used", "已使用"),
+    ("network", "網路"),
+    ("download", "下載"),
+    ("upload", "上傳"),
+    ("battery", "電池"),
+    ("charging", "充電中"),
+    ("noBattery", "無電池"),
+    ("uptime", "已運行"),
+    ("nothingPlaying", "沒有播放"),
+    ("playing", "播放中"),
+    ("paused", "已暫停"),
+    ("days", "天"),
+    ("hours", "小時"),
+    ("minutes", "分鐘"),
+    ("today", "今天"),
+    ("week", "本週"),
+    ("month", "本月"),
+    ("year", "今年"),
+    ("day", "日"),
+    ("until", "距離"),
+    ("newYear", "新年"),
+    ("feels", "體感"),
+    ("humidity", "濕度"),
+    ("wind", "風速"),
+    ("sunrise", "日出"),
+    ("sunset", "日落"),
+    ("moon", "月亮"),
+    ("total", "總計"),
+    ("waiting", "正在獲取天氣"),
+    ("clear", "晴"),
+    ("partly", "多雲"),
+    ("cloudy", "陰"),
+    ("fog", "霧"),
+    ("drizzle", "毛毛雨"),
+    ("rain", "雨"),
+    ("snow", "雪"),
+    ("storm", "雷雨"),
+];
+
+/// `key` in `language` (`tr`, `zh-CN`, `zh-TW`, ...), English when the language is not one of the app's.
 #[must_use]
 pub fn word(language: &str, key: &str) -> Option<&'static str> {
+    if language.split(['-', '_']).next() == Some("pt") {
+        return Some(match key {
+            "processor" => "Processador",
+            "memory" => "Memória",
+            "graphics" => "Placa de vídeo",
+            "disk" => "Disco",
+            "free" => "livre",
+            "used" => "usado",
+            "network" => "Rede",
+            "download" => "Download",
+            "upload" => "Upload",
+            "battery" => "Bateria",
+            "charging" => "Carregando",
+            "noBattery" => "Sem bateria",
+            "uptime" => "Ligado há",
+            "nothingPlaying" => "Nada em reprodução",
+            "playing" => "Reproduzindo",
+            "paused" => "Pausado",
+            "days" => "dias",
+            "hours" => "horas",
+            "minutes" => "minutos",
+            "today" => "Hoje",
+            "week" => "Semana",
+            "month" => "Mês",
+            "year" => "Ano",
+            "day" => "Dia",
+            "until" => "até",
+            "newYear" => "Ano-Novo",
+            "feels" => "Sensação térmica",
+            "humidity" => "Umidade",
+            "wind" => "Vento",
+            "sunrise" => "Nascer do sol",
+            "sunset" => "Pôr do sol",
+            "moon" => "Lua",
+            "total" => "Total",
+            "waiting" => "Aguardando previsão do tempo",
+            "clear" => "Céu limpo",
+            "partly" => "Parcialmente nublado",
+            "cloudy" => "Nublado",
+            "fog" => "Neblina",
+            "drizzle" => "Garoa",
+            "rain" => "Chuva",
+            "snow" => "Neve",
+            "storm" => "Tempestade",
+            _ => return None,
+        });
+    }
+    if language.split(['-', '_']).next() == Some("vi") {
+        return Some(match key {
+            "processor" => "Bộ xử lý",
+            "memory" => "Bộ nhớ",
+            "graphics" => "Card đồ họa",
+            "disk" => "Ổ đĩa",
+            "free" => "trống",
+            "used" => "đã dùng",
+            "network" => "Mạng",
+            "download" => "Tải xuống",
+            "upload" => "Tải lên",
+            "battery" => "Pin",
+            "charging" => "Đang sạc",
+            "noBattery" => "Không có pin",
+            "uptime" => "Đã bật",
+            "nothingPlaying" => "Không phát gì",
+            "playing" => "Đang phát",
+            "paused" => "Đã tạm dừng",
+            "days" => "ngày",
+            "hours" => "giờ",
+            "minutes" => "phút",
+            "today" => "Hôm nay",
+            "week" => "Tuần",
+            "month" => "Tháng",
+            "year" => "Năm",
+            "day" => "Ngày",
+            "until" => "đến",
+            "newYear" => "Năm mới",
+            "feels" => "Cảm giác như",
+            "humidity" => "Độ ẩm",
+            "wind" => "Gió",
+            "sunrise" => "Mặt trời mọc",
+            "sunset" => "Mặt trời lặn",
+            "moon" => "Mặt trăng",
+            "total" => "Tổng",
+            "waiting" => "Đang chờ dự báo thời tiết",
+            "clear" => "Trời quang",
+            "partly" => "Ít mây",
+            "cloudy" => "Nhiều mây",
+            "fog" => "Sương mù",
+            "drizzle" => "Mưa phùn",
+            "rain" => "Mưa",
+            "snow" => "Tuyết",
+            "storm" => "Giông bão",
+            _ => return None,
+        });
+    }
+    if language.eq_ignore_ascii_case("zh-TW") {
+        return ZH_TW_WORDS
+            .iter()
+            .find(|(known, _)| *known == key)
+            .map(|(_, word)| *word);
+    }
     let column = match language.split(['-', '_']).next().unwrap_or("") {
         "tr" => 1,
         "es" => 2,
@@ -376,6 +654,7 @@ pub fn word(language: &str, key: &str) -> Option<&'static str> {
         "zh" => 4,
         "ar" => 5,
         "fa" => 6,
+        "fr" => 7,
         _ => 0,
     };
     WORDS
@@ -392,7 +671,15 @@ mod tests {
     fn words_come_in_the_apps_languages() {
         assert_eq!(word("tr", "memory"), Some("Bellek"));
         assert_eq!(word("zh-CN", "rain"), Some("雨"));
+        assert_eq!(word("zh-TW", "memory"), Some("記憶體"));
+        assert_eq!(ZH_TW_WORDS.len(), WORDS.len());
+        assert_eq!(word("fr", "memory"), Some("Mémoire"));
+        assert_eq!(word("fr-CH", "rain"), Some("Pluie"));
         assert_eq!(word("de-DE", "rain"), Some("Rain"));
         assert_eq!(word("tr", "nonsense"), None);
+        assert_eq!(word("pt-BR", "rain"), Some("Chuva"));
+        assert_eq!(word("pt-BR", "nonsense"), None);
+        assert_eq!(word("vi-VN", "rain"), Some("Mưa"));
+        assert_eq!(word("vi", "nonsense"), None);
     }
 }

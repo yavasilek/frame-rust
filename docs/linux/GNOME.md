@@ -23,14 +23,15 @@ Without the extension the worker refuses to start (it would otherwise show up as
 
 ## Install the extension
 
-The `.deb` package already contains the extension. After installing it, log out and back in, then
+The `.deb`, Fedora and Arch packages already contain the extension. After installing one, log out and back in, then
 press **Enable** in the app's notice (or use `gnome-extensions enable` below). See the
 [user guide](USER_GUIDE.md#install).
 
 To install it by hand from a source checkout instead, run from the repository root:
 
 ```bash
-gnome-extensions pack --extra-source=LICENSE linux/gnome-shell-extension/frame-rust@zamiul-rashid.github.io
+gnome-extensions pack --extra-source=LICENSE --extra-source=mirrors.js --extra-source=stillPainter.js \
+    linux/gnome-shell-extension/frame-rust@zamiul-rashid.github.io
 gnome-extensions install --force frame-rust@zamiul-rashid.github.io.shell-extension.zip
 ```
 
@@ -94,6 +95,7 @@ The worker uses the same pause settings and rules as on Windows:
 | Trigger | Source on Linux |
 |---|---|
 | Maximized or fullscreen window (per monitor or all) | the extension: windows on the active workspace that are not minimized |
+| App in use (off by default) | the focused window; a dialog counts as its application, frame-rust's own window does not count |
 | Screen lock | the extension, and logind `LockedHint` of the session |
 | Battery Saver | power-profiles-daemon profile `power-saver` **while** UPower reports `OnBattery` |
 | On battery | UPower `OnBattery` |
@@ -153,11 +155,11 @@ cargo run -p frame-tools --release -- run-video path/to/picture.png --seconds 30
 - `--monitor <connector>` plays on one monitor, `--scale fill|fit|stretch|center` picks the scaling, `--unmute` and `--volume` control audio (muted by default).
 - **Hardware decoding:** video is decoded on the GPU that draws the wallpaper. On Intel and AMD that is VA-API only, so a laptop's NVIDIA GPU is left alone; when NVIDIA draws the wallpaper, or high performance mode is on, NVDEC is used. Without a usable decoder the video is decoded on the CPU and one warning names the package to install (`intel-media-va-driver`, or `intel-media-va-driver-non-free` for AV1; AMD's driver is in `mesa-libgallium`). Check the `hwdec=...` value in the line printed after start (`vaapi`, `nvdec`, `nvdec-copy`, or `no`). `--backend software` forces CPU decoding. The other `--backend` values are Windows-only and ignored.
 - If `libmpv.so.2` cannot be loaded, `run-video` exits with status 1 and lists the places it searched. `FRAME_MPV_DLL=<path>` or `--mpv-dll <path>` points at a specific library.
-- Known limits: the 32 px GNOME 46 strip and the overview limits above apply.
+- Known limits: the 32 px GNOME 46 strip and the overview limits below apply.
 
 ## Uninstall
 
-A packaged install is removed with `sudo apt remove frame-rust`. A copy installed by hand is in
+A packaged install is removed with `sudo apt remove frame-rust` (Fedora: `sudo dnf5 remove frame-rust`; Arch: `sudo pacman -R frame-rust-git`). A copy installed by hand is in
 your home folder and takes precedence over the package's copy. Remove a hand-installed copy with:
 
 ```bash
@@ -179,7 +181,14 @@ Log out and in to unload it from a running session.
 
 ## Known limits
 
-- The wallpaper is **hidden in the Activities overview**, which shows the default GNOME background.
+- The **Activities overview shows a still picture** of the wallpaper: the frame that was on the desktop
+  when it opened. A moving picture there would cost more CPU than the desktop itself. The wallpaper keeps
+  playing behind the overview, so the picture jumps to the current moment when the overview closes. A
+  wallpaper that is started or changed while the overview is open appears there as well (a web page as
+  far as it has loaded within 6 seconds). The lock screen
+  keeps the default background. If a GNOME version changes the shell internals used for this
+  (`BackgroundManager._createBackgroundActor`), the overview shows the default background and the
+  shell's log has one warning.
 - The GNOME **desktop right-click menu is lost** where nothing else covers the desktop, because
   the wallpaper sits where the background normally receives clicks. With Ubuntu's desktop icons
   enabled, its menu is there as usual.
@@ -188,7 +197,9 @@ Log out and in to unload it from a running session.
   on a shell internal (`Main.layoutManager._backgroundGroup`) that may change.
 - While a wallpaper is adopted, the extension inhibits unredirection (direct scan-out), because
   Mutter would otherwise not paint the top bar and dock over a wallpaper that is alone on its
-  monitor. The inhibition is released while any monitor is fullscreen, so games keep scan-out.
+  monitor. The inhibition is released while every monitor with a wallpaper is fullscreen, so games
+  keep scan-out there. The switch covers the whole compositor: a fullscreen game gets no scan-out
+  while another monitor shows a wallpaper.
 - **GNOME 46:** `Meta.Window.set_type` does not exist, so the extension fakes `skip_taskbar` and
   filters the app list instead. The wallpaper is still hidden from Alt-Tab, the overview and the
   dash (verified in the headless 46 shell), but the window is constrained to the work area: it is

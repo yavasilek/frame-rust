@@ -303,6 +303,9 @@ fn build_media_player_html(is_image: bool, is_gif: bool, cfg: &MediaWallpaperCon
       window.__frameSetMuted = function (muted) {{
         v.muted = Boolean(muted);
       }};
+      window.__frameSetVolume = function (volume) {{
+        v.volume = volume;
+      }};
     }})();
   </script>
 </body>
@@ -458,6 +461,12 @@ fn read_exact_or_eof(file: &mut File, buf: &mut [u8]) -> std::io::Result<usize> 
 
 #[cfg(windows)]
 impl MediaWallpaperView {
+    /// The browser process that this view belongs to and that plays its sound.
+    #[must_use]
+    pub fn browser_process(&self) -> Option<u32> {
+        crate::host::browser_process_of(&self.webview)
+    }
+
     /// Attaches a zero-DLL hardware-accelerated WebView2 media player to `parent_window`.
     pub fn build_for_window<W: HasWindowHandle>(
         parent_window: &W,
@@ -556,6 +565,17 @@ impl MediaWallpaperView {
             let js = format!(
                 "window.__frameSetMuted && window.__frameSetMuted({});",
                 if muted { "true" } else { "false" }
+            );
+            let _ = self.webview.evaluate_script(&js);
+        }
+    }
+
+    /// Plays a `<video>` on at another volume (`0.0..=1.0`).
+    pub fn set_volume(&self, volume: f64) {
+        if !self.is_image {
+            let js = format!(
+                "window.__frameSetVolume && window.__frameSetVolume({:.4});",
+                volume.clamp(0.0, 1.0)
             );
             let _ = self.webview.evaluate_script(&js);
         }

@@ -24,6 +24,7 @@ use wayland_client::backend::ObjectId;
 use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::{wl_output, wl_seat};
 use wayland_client::{Connection, EventQueue, QueueHandle};
+use wayland_protocols::wp::alpha_modifier::v1::client::wp_alpha_modifier_v1::WpAlphaModifierV1;
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1;
@@ -45,6 +46,8 @@ pub(crate) struct WaylandState {
     pub(crate) fractional_scale_manager: Option<WpFractionalScaleManagerV1>,
     /// `wp_viewporter`, when the compositor offers it.
     pub(crate) viewporter: Option<WpViewporter>,
+    /// `wp_alpha_modifier_v1`, when the compositor offers it.
+    pub(crate) alpha_modifier: Option<WpAlphaModifierV1>,
     /// Set whenever an output appeared, changed or vanished; cleared by the host.
     outputs_dirty: bool,
     /// Per-window shared state keyed by `wl_surface` id; entries die with their window.
@@ -120,8 +123,14 @@ pub(crate) fn connect_plasma(
         .ok_or_else(|| DesktopHostError::Wayland("missing absolute XDG_RUNTIME_DIR".into()))?;
     // Qt aborts its host process on a socket collision. Each plugin engine
     // publishes a unique name. Ignore stale sockets after a shell restart.
-    let entries =
-        std::fs::read_dir(runtime).map_err(|err| DesktopHostError::Wayland(err.to_string()))?;
+    // Flatpak can share a directory, but cannot match the changing socket names
+    // with a wildcard. Also check the runtime root for existing native plugins.
+    let shared = std::fs::read_dir(runtime.join(PLASMA_DISPLAY))
+        .into_iter()
+        .flatten();
+    let entries = shared.chain(
+        std::fs::read_dir(&runtime).map_err(|err| DesktopHostError::Wayland(err.to_string()))?,
+    );
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut last_error = None;
     let mut found = false;
@@ -132,7 +141,9 @@ pub(crate) fn connect_plasma(
             if !is_plasma_socket(&name) || !entry.file_type().ok()?.is_socket() {
                 return None;
             }
-            Some((name, super::connect_unix(&entry.path()).ok()?))
+            let path = entry.path();
+            let display = path.strip_prefix(&runtime).ok()?.to_str()?.to_owned();
+            Some((display, super::connect_unix(&path).ok()?))
         })
         .peekable();
     while let Some((name, socket)) = candidates.next() {
@@ -234,6 +245,7 @@ fn init(conn: Connection) -> Result<(Connection, EventQueue<WaylandState>, Wayla
     let layer_shell = LayerShell::bind(&globals, &qh).ok();
     let fractional_scale_manager = globals.bind(&qh, 1..=1, ()).ok();
     let viewporter = globals.bind(&qh, 1..=1, ()).ok();
+    let alpha_modifier = globals.bind(&qh, 1..=1, ()).ok();
     let mut state = WaylandState {
         private_display: None,
         registry_state: RegistryState::new(&globals),
@@ -242,6 +254,7 @@ fn init(conn: Connection) -> Result<(Connection, EventQueue<WaylandState>, Wayla
         xdg_shell,
         fractional_scale_manager,
         viewporter,
+        alpha_modifier,
         layer_shell,
         outputs_dirty: false,
         windows: HashMap::new(),

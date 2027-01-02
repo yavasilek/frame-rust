@@ -966,6 +966,24 @@ struct LiveParticle {
     orbit: Option<([f32; 3], f32)>,
     /// Part of the next step that it lives: it is born at some point of its first one.
     share: f32,
+    /// Which one of its system it is, counted from the first.
+    id: u64,
+    /// The particle of the parent system that it belongs to, in a system that follows.
+    owner: u64,
+}
+
+/// A particle of the parent system that a system of the type `eventfollow` goes along with. Each
+/// one has a copy of the system for itself: the ghosts of Workshop 1425503532 are drawn this way.
+struct Followed {
+    id: u64,
+    /// In the space of the system that follows.
+    pos: [f32; 3],
+    /// It is still there. When it goes, its last particles may live to their end.
+    alive: bool,
+    emit_accum: Vec<f32>,
+    did_burst: bool,
+    /// How many particles it has here.
+    count: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -1017,6 +1035,8 @@ struct ParticleSimState {
     did_burst: bool,
     /// Particles emitted so far, for initializers that place them in order.
     emitted: u64,
+    /// Those of the parent system that this one follows, in the order of their `id`.
+    followed: Vec<Followed>,
     sim_time: f32,
     last_render_time: Option<f32>,
     rng: FastRng,
@@ -1028,6 +1048,8 @@ struct ParticleSimState {
 
 struct ChildParticleLayer {
     layer: ParticleLayer,
+    /// It belongs to the system as a whole, not to one of its particles.
+    fixed: bool,
     local_origin: [f32; 3],
     local_scale: [f32; 3],
     local_angles: [f32; 3],
@@ -1128,8 +1150,19 @@ pub struct ParticleLayer {
     world_space: bool,
     /// Scale of the object in the last frame, for `world_space`.
     object_scale: Cell<f32>,
+    /// A copy of the system goes along with every particle of the parent system.
+    follows: bool,
+    /// How many particles one copy may have, and how long it has run when it appears.
+    each_max: usize,
+    starts_at: f32,
+    /// A system without a renderer only moves its particles, for others to follow.
+    draws: bool,
+    /// The color of the object applies. Not with flag 8, which keeps the eyes of the ghosts of
+    /// Workshop 1425503532 white.
+    takes_color: bool,
     camera_z: f32,
-    color_override: Option<[f32; 3]>,
+    /// Color of the particles born from now on, in place of the preset's.
+    color_override: Cell<Option<[f32; 3]>>,
     /// Optional `USERCOLORBLEND` two-color palette `(color1, color2)` from `mat_pass.usershadervalues`.
     user_color_blend: Option<([f32; 3], [f32; 3])>,
     seq_multiplier: f32,
@@ -1214,6 +1247,7 @@ impl ParticleLayer {
             alpha,
             instance_override,
             None,
+            None,
             user_props,
             ortho_height,
             perspective_fov_deg,
@@ -1246,6 +1280,8 @@ impl ParticleLayer {
         alpha: f32,
         instance_override: Option<&Value>,
         child_maxcount_cap: Option<u32>,
+        // How many particles of its parent it can follow, if it does.
+        following: Option<usize>,
         user_props: &BTreeMap<String, Value>,
         ortho_height: f32,
         perspective_fov_deg: f32,
@@ -1362,8 +1398,8 @@ impl ParticleLayer {
         });
         let def_flags = def.flags.unwrap_or(0);
         let perspective = (def_flags & 4) != 0;
-        // Perspective camera distance from the scene's `perspectiveoverridefov` (or `fov`, default 50°):
-        // `camera_z = ortho_h / (2 * tan(fov_y / 2))`.
+        let takes_color = (def_flags & 8) == 0;
+        // How far the camera of these particles is from the scene: `ortho_h / (2 * tan(fov / 2))`.
         let half_fov_rad = (perspective_fov_deg.clamp(10.0, 160.0) * 0.5).to_radians();
         let camera_z = (ortho_height.max(64.0) / (2.0 * half_fov_rad.tan())).max(120.0);
 
@@ -1375,7 +1411,8 @@ impl ParticleLayer {
             as f32;
         // The count override of the object changes how many come out, not how many fit: counted in
         // Wallpaper Engine with overrides of 0.5 and 3. Only the density setting changes both.
-        let max_count = effective_particle_max_count(base_max, density);
+        let each_max = effective_particle_max_count(base_max, density);
+        let max_count = (each_max * following.unwrap_or(1).max(1)).min(each_max.max(4096));
         let avg_lifetime = def
             .initializer
             .iter()
@@ -1678,9 +1715,20 @@ impl ParticleLayer {
                     .child_type
                     .as_deref()
                     .is_none_or(|t| t.eq_ignore_ascii_case("static") || t.is_empty());
-                if !is_static_child {
+                let follows = child_def
+                    .child_type
+                    .as_deref()
+                    .is_some_and(|t| t.eq_ignore_ascii_case("eventfollow"));
+                if !is_static_child && !follows {
                     continue;
                 }
+                // What is fixed to a system that follows goes where that goes.
+                let follow = if follows {
+                    let systems = child_def.maxcount.map_or(usize::MAX, |max| max as usize);
+                    Some(max_count.min(systems).max(1))
+                } else {
+                    following
+                };
                 let c_origin = child_def
                     .origin
                     .as_deref()
@@ -1713,7 +1761,8 @@ impl ParticleLayer {
                     brightness,
                     alpha,
                     instance_override,
-                    child_def.maxcount,
+                    child_def.maxcount.filter(|_| is_static_child),
+                    follow,
                     user_props,
                     ortho_height,
                     perspective_fov_deg,
@@ -1730,6 +1779,7 @@ impl ParticleLayer {
                 ) {
                     children.push(ChildParticleLayer {
                         layer: child_layer,
+                        fixed: is_static_child,
                         local_origin: c_origin,
                         local_scale: c_scale,
                         local_angles: c_angles,
@@ -1772,8 +1822,13 @@ impl ParticleLayer {
             perspective,
             world_space: (def_flags & 1) != 0,
             object_scale: Cell::new(1.0),
+            follows: following.is_some(),
+            each_max,
+            starts_at: def.starttime.unwrap_or(0.0).clamp(0.0, 60.0),
+            draws: !has_empty_renderer(&json),
+            takes_color,
             camera_z,
-            color_override: ov.color_override,
+            color_override: Cell::new(ov.color_override.filter(|_| takes_color)),
             user_color_blend,
             seq_multiplier: def.sequencemultiplier.unwrap_or(1.0).max(0.01),
             random_frame: def
@@ -1812,6 +1867,7 @@ impl ParticleLayer {
                 emit_accum: vec![0.0; emit_len],
                 did_burst: false,
                 emitted: 0,
+                followed: Vec::new(),
                 sim_time: 0.0,
                 last_render_time: None,
                 rng: FastRng::new(seed),
@@ -1963,8 +2019,13 @@ impl ParticleLayer {
             perspective: self.perspective,
             world_space: self.world_space,
             object_scale: self.object_scale.clone(),
+            follows: self.follows,
+            each_max: self.each_max,
+            starts_at: self.starts_at,
+            draws: self.draws,
+            takes_color: self.takes_color,
             camera_z: self.camera_z,
-            color_override: self.color_override,
+            color_override: Cell::new(self.color_override.get()),
             user_color_blend: self.user_color_blend,
             seq_multiplier: self.seq_multiplier,
             random_frame: self.random_frame,
@@ -1988,6 +2049,7 @@ impl ParticleLayer {
                 emit_accum: vec![0.0; self.emitters.len()],
                 did_burst: false,
                 emitted: 0,
+                followed: Vec::new(),
                 sim_time: 0.0,
                 last_render_time: Some(spawn_time),
                 rng: FastRng::new(seed),
@@ -2017,6 +2079,7 @@ impl ParticleLayer {
                         spawn_time,
                         seed.wrapping_add(ci as u64 + 1),
                     ),
+                    fixed: c.fixed,
                     local_origin: c.local_origin,
                     local_scale: c.local_scale,
                     local_angles: c.local_angles,
@@ -2039,6 +2102,16 @@ impl ParticleLayer {
             || self.children.iter().any(|c| c.layer.uses_cursor())
     }
 
+    /// Sets the color of the particles born from now on (a scripted `instanceoverride.colorn`).
+    pub fn set_color_override(&self, color: [f32; 3]) {
+        if self.takes_color {
+            self.color_override.set(Some(color));
+        }
+        for child in &self.children {
+            child.layer.set_color_override(color);
+        }
+    }
+
     /// Returns the number of live instances ready to draw (including attached static children).
     pub fn update_and_upload(
         &self,
@@ -2051,6 +2124,25 @@ impl ParticleLayer {
         let mut total = self_count;
         for child in &self.children {
             let local_m = mat4_trs(child.local_origin, child.local_angles, child.local_scale);
+            if child.layer.follows {
+                let targets = if child.fixed && self.follows {
+                    // Fixed to a system that follows: along with the same particles.
+                    let st = self.state.borrow();
+                    let alive = st.followed.iter().filter(|one| one.alive);
+                    alive.map(|one| (one.id, one.pos)).collect()
+                } else {
+                    self.placed()
+                };
+                let inverse = crate::puppet::invert_mat4(&local_m);
+                // The place of the child itself is part of its transform.
+                let turn = |v: [f32; 3]| -> [f32; 3] {
+                    std::array::from_fn(|i| {
+                        inverse[i] * v[0] + inverse[4 + i] * v[1] + inverse[8 + i] * v[2]
+                    })
+                };
+                let targets: Vec<_> = targets.iter().map(|&(id, at)| (id, turn(at))).collect();
+                child.layer.follow(&targets);
+            }
             let child_model = mat4_mul(frame.model, local_m);
             let child_mvp = mat4_mul(frame.vp, child_model);
             let child_frame = ParticleFrameContext {
@@ -2113,10 +2205,15 @@ impl ParticleLayer {
             self.advance_by(dt_total * self.rate_mult.max(0.0), cursor_local);
         }
 
+        if !self.draws {
+            return 0;
+        }
+
         if let Some(ref custom) = self.custom_shader {
             let mut st = self.state.borrow_mut();
             let ParticleSimState {
                 particles,
+                followed,
                 scratch_custom_verts,
                 scratch_ubo,
                 ..
@@ -2145,9 +2242,10 @@ impl ParticleLayer {
                     p.alpha * layer_alpha,
                 ];
                 let tc4_c1 = [p.vel[0], p.vel[1], p.vel[2], age_frac];
+                let position = self.shown_at(followed, p);
                 for c in CORNERS {
                     scratch_custom_verts.push(ParticleCustomVertex {
-                        position: p.pos,
+                        position,
                         tc4: [c[0], c[1], p.rot_z, p_size],
                         color: col,
                         tc2: [0.0, 0.0],
@@ -2190,7 +2288,11 @@ impl ParticleLayer {
 
         let ubo = ParticleUniforms {
             model: frame.model,
-            vp: frame.vp,
+            vp: if self.perspective && frame.vp[11] == 0.0 {
+                mat4_mul(frame.vp, perspective_onto_scene(frame, self.camera_z))
+            } else {
+                frame.vp
+            },
             tint: [
                 self.color[0] * self.brightness,
                 self.color[1] * self.brightness,
@@ -2215,10 +2317,24 @@ impl ParticleLayer {
         }
         let ParticleSimState {
             particles,
+            followed,
             scratch_instances,
             ..
         } = &mut *st;
         scratch_instances.clear();
+        // Copies of a system are drawn one after the other, each where it is.
+        let placed: Vec<LiveParticle>;
+        let particles: &[LiveParticle] = if self.follows {
+            let mut all = particles.clone();
+            for p in &mut all {
+                p.pos = self.shown_at(followed, p);
+            }
+            all.sort_by_key(|p| p.owner);
+            placed = all;
+            &placed
+        } else {
+            particles
+        };
 
         let frame_count = self.sprite_uv_frames.len();
         if matches!(self.renderer_kind, RendererKind::Rope) {
@@ -2227,74 +2343,79 @@ impl ParticleLayer {
             } else {
                 self.default_uv_rect
             };
-            let last = particles.len().saturating_sub(1);
-            let seg_count = last.max(1) as f32;
-            for seg_idx in 0..last {
-                let (p0, p1) = (&particles[seg_idx], &particles[seg_idx + 1]);
-                let before = particles[seg_idx.saturating_sub(1)].pos;
-                let after = particles[(seg_idx + 2).min(last)].pos;
-                let step = 1.0 / ROPE_STEPS as f32;
-                // The ribbon turns evenly from the direction at one particle to that at the next,
-                // and narrows where they differ much, as in Wallpaper Engine's shader.
-                let facing = |t: f32| {
-                    let along = catmull_rom_direction(before, p0.pos, p1.pos, after, t);
-                    let length = along[0].hypot(along[1]);
-                    let segment = [p1.pos[0] - p0.pos[0], p1.pos[1] - p0.pos[1]];
-                    if length > 1e-3 {
-                        [along[0] / length, along[1] / length]
-                    } else {
-                        let length = segment[0].hypot(segment[1]).max(1e-3);
-                        [segment[0] / length, segment[1] / length]
-                    }
-                };
-                let (first, second) = (facing(0.0), facing(1.0));
-                let turned = |t: f32| [lerp(first[0], second[0], t), lerp(first[1], second[1], t)];
-                for part in 0..ROPE_STEPS {
-                    let (from, to) = (part as f32 * step, (part + 1) as f32 * step);
-                    let mid = (from + to) * 0.5;
-                    let alpha = lerp(p0.alpha, p1.alpha, mid);
-                    // Width of the ribbon at each end, as measured in Wallpaper Engine: the size
-                    // of the particle. `particles` is oldest first, so `from` is the older end.
-                    let w0 = lerp(p0.size, p1.size, from).max(1e-3);
-                    let w1 = lerp(p0.size, p1.size, to).max(0.0);
-                    if alpha <= 0.001 || (w0 <= 1e-3 && w1 <= 1e-3) {
-                        continue;
-                    }
-                    let a = catmull_rom(before, p0.pos, p1.pos, after, from);
-                    let b = catmull_rom(before, p0.pos, p1.pos, after, to);
-                    if (b[0] - a[0]).hypot(b[1] - a[1]) <= 1e-3 {
-                        continue;
-                    }
-                    let (near, far) = (turned(from), turned(to));
-                    let w0 = w0 * near[0].hypot(near[1]).max(0.2);
-                    let w1 = w1 * far[0].hypot(far[1]).max(0.2);
-                    let rgb: [f32; 3] =
-                        std::array::from_fn(|i| lerp(p0.color[i], p1.color[i], mid));
-                    let final_rgb = if let Some((c1, c2)) = self.user_color_blend {
-                        let t = rgb[0].clamp(0.0, 1.0);
-                        std::array::from_fn(|i| lerp(c1[i], c2[i], t))
-                    } else {
-                        rgb
+            for particles in particles.chunk_by(|a, b| a.owner == b.owner) {
+                let last = particles.len().saturating_sub(1);
+                let seg_count = last.max(1) as f32;
+                for seg_idx in 0..last {
+                    let (p0, p1) = (&particles[seg_idx], &particles[seg_idx + 1]);
+                    let before = particles[seg_idx.saturating_sub(1)].pos;
+                    let after = particles[(seg_idx + 2).min(last)].pos;
+                    let step = 1.0 / ROPE_STEPS as f32;
+                    // The ribbon turns evenly from the direction at one particle to that at the next,
+                    // and narrows where they differ much, as in Wallpaper Engine's shader.
+                    let facing = |t: f32| {
+                        let along = catmull_rom_direction(before, p0.pos, p1.pos, after, t);
+                        let length = along[0].hypot(along[1]);
+                        let segment = [p1.pos[0] - p0.pos[0], p1.pos[1] - p0.pos[1]];
+                        if length > 1e-3 {
+                            [along[0] / length, along[1] / length]
+                        } else {
+                            let length = segment[0].hypot(segment[1]).max(1e-3);
+                            [segment[0] / length, segment[1] / length]
+                        }
                     };
-                    let inst_alpha = if self.user_color_blend.is_some() {
-                        alpha * 0.5
-                    } else {
-                        alpha
-                    };
-                    // V runs along the whole rope, so beam textures stay solid across the joints
-                    // and only fade at its ends.
-                    let v_at = |t: f32| {
-                        base_uv[1] + (base_uv[3] - base_uv[1]) * (seg_idx as f32 + t) / seg_count
-                    };
-                    let taper = (w1 / w0).clamp(0.0, 8.0);
-                    scratch_instances.push(ParticleInstance {
-                        pos_rot: [a[0], a[1], (a[2] + b[2]) * 0.5, 2.0 + taper],
-                        axis_size: [b[0], b[1], w0, 0.0],
-                        color_rgba: [final_rgb[0], final_rgb[1], final_rgb[2], inst_alpha],
-                        // The quad takes its first V at its far end.
-                        uv_rect: [base_uv[0], v_at(to), base_uv[2], v_at(from)],
-                        joint: [near[1].atan2(near[0]), far[1].atan2(far[0])],
-                    });
+                    let (first, second) = (facing(0.0), facing(1.0));
+                    let turned =
+                        |t: f32| [lerp(first[0], second[0], t), lerp(first[1], second[1], t)];
+                    for part in 0..ROPE_STEPS {
+                        let (from, to) = (part as f32 * step, (part + 1) as f32 * step);
+                        let mid = (from + to) * 0.5;
+                        let alpha = lerp(p0.alpha, p1.alpha, mid);
+                        // Width of the ribbon at each end, as measured in Wallpaper Engine: the size
+                        // of the particle. `particles` is oldest first, so `from` is the older end.
+                        let w0 = lerp(p0.size, p1.size, from).max(1e-3);
+                        let w1 = lerp(p0.size, p1.size, to).max(0.0);
+                        if alpha <= 0.001 || (w0 <= 1e-3 && w1 <= 1e-3) {
+                            continue;
+                        }
+                        let a = catmull_rom(before, p0.pos, p1.pos, after, from);
+                        let b = catmull_rom(before, p0.pos, p1.pos, after, to);
+                        if (b[0] - a[0]).hypot(b[1] - a[1]) <= 1e-3 {
+                            continue;
+                        }
+                        let (near, far) = (turned(from), turned(to));
+                        let w0 = w0 * near[0].hypot(near[1]).max(0.2);
+                        let w1 = w1 * far[0].hypot(far[1]).max(0.2);
+                        let rgb: [f32; 3] =
+                            std::array::from_fn(|i| lerp(p0.color[i], p1.color[i], mid));
+                        let final_rgb = if let Some((c1, c2)) = self.user_color_blend {
+                            let t = rgb[0].clamp(0.0, 1.0);
+                            std::array::from_fn(|i| lerp(c1[i], c2[i], t))
+                        } else {
+                            rgb
+                        };
+                        let inst_alpha = if self.user_color_blend.is_some() {
+                            alpha * 0.5
+                        } else {
+                            alpha
+                        };
+                        // V runs along the whole rope from its newest particle, as the trails of
+                        // Workshop 1425503532 show, so beam textures stay solid across the joints
+                        // and only fade at its ends.
+                        let v_at = |t: f32| {
+                            base_uv[3]
+                                - (base_uv[3] - base_uv[1]) * (seg_idx as f32 + t) / seg_count
+                        };
+                        let taper = (w1 / w0).clamp(0.0, 8.0);
+                        scratch_instances.push(ParticleInstance {
+                            pos_rot: [a[0], a[1], (a[2] + b[2]) * 0.5, 2.0 + taper],
+                            axis_size: [b[0], b[1], w0, 0.0],
+                            color_rgba: [final_rgb[0], final_rgb[1], final_rgb[2], inst_alpha],
+                            // The quad takes its first V at its far end.
+                            uv_rect: [base_uv[0], v_at(to), base_uv[2], v_at(from)],
+                            joint: [near[1].atan2(near[0]), far[1].atan2(far[0])],
+                        });
+                    }
                 }
             }
         } else {
@@ -2316,8 +2437,7 @@ impl ParticleLayer {
                 // in local emitter space; scaling by `0.5` aligns fog, light shafts, leaves, fireflies,
                 // and raindrops with real WE proportions.
                 let half_size = p.size * 0.5 / self.object_scale.get();
-                let (dir_x, dir_y, mut width, mut height, is_trail_flag) = match self.renderer_kind
-                {
+                let (dir_x, dir_y, width, height, is_trail_flag) = match self.renderer_kind {
                     RendererKind::Sprite | RendererKind::Rope => {
                         let (s, c) = p.rot_z.sin_cos();
                         (s, c, half_size, half_size * self.tex_aspect, 0.0f32)
@@ -2375,26 +2495,7 @@ impl ParticleLayer {
                 };
 
                 let mut inst_alpha = p.alpha;
-                let (px, py, pz) = if self.perspective {
-                    // True perspective projection using `camera_z = ortho_h / (2 * tan(fov_y / 2))`.
-                    // Cull particles behind the camera near plane and apply a smooth near-plane fade
-                    // instead of clamping behind-camera Z onto a flat plane.
-                    let depth = self.camera_z - p.pos[2];
-                    let near_clip = (self.camera_z * 0.08).max(24.0);
-                    if depth <= near_clip {
-                        continue;
-                    }
-                    let near_fade_end = near_clip * 2.75;
-                    let near_fade = ((depth - near_clip) / (near_fade_end - near_clip).max(1.0))
-                        .clamp(0.0, 1.0);
-                    let persp = (self.camera_z / depth).clamp(0.25, 10.0);
-                    width *= persp;
-                    height *= persp;
-                    inst_alpha *= near_fade;
-                    (p.pos[0] * persp, p.pos[1] * persp, 0.0)
-                } else {
-                    (p.pos[0], p.pos[1], p.pos[2])
-                };
+                let [px, py, pz] = p.pos;
 
                 let uv_rect = if frame_count > 0 {
                     let idx = if self.random_frame {
@@ -2594,6 +2695,10 @@ impl ParticleLayer {
             let Some(anchor) = self.emitter_anchor(self.emitter_cps[idx], cursor_local) else {
                 continue;
             };
+            if self.follows {
+                self.emit_for_followed(&mut st, idx, rate * dt, anchor, sim_time);
+                continue;
+            }
             st.emit_accum[idx] += rate * dt;
             let to_spawn = (st.emit_accum[idx].floor() as u32).saturating_add(burst);
             st.emit_accum[idx] -= st.emit_accum[idx].floor();
@@ -2602,35 +2707,22 @@ impl ParticleLayer {
                 if st.particles.len() >= self.max_count {
                     break;
                 }
-                let mut p = self.spawn_particle(emitter, &mut st.rng, sim_time);
-                let (speed_min, speed_max) = self.emitter_speeds[idx];
-                if speed_min != 0.0 || speed_max != 0.0 {
-                    // New particles leave the emitter center in a straight line, or head for it
-                    // if the speed is negative (the beams of `magic_focus`, #166).
-                    let (EmitterKind::SphereRandom { origin, .. }
-                    | EmitterKind::BoxRandom { origin, .. }) = emitter;
-                    let mut away: [f32; 3] = std::array::from_fn(|i| p.pos[i] - origin[i]);
-                    if length3(away) < 1e-3 {
-                        let theta = st.rng.range(0.0, TAU);
-                        away = [theta.cos(), theta.sin(), 0.0];
-                    }
-                    let speed = st
-                        .rng
-                        .range(speed_min.min(speed_max), speed_min.max(speed_max))
-                        / length3(away)
-                        / self.object_scale.get();
-                    for (vel, dir) in p.vel.iter_mut().zip(away) {
-                        *vel += dir * speed;
-                    }
-                }
+                let mut p = self.spawn_from(idx, &mut st.rng, sim_time);
                 let anchor = self
                     .place_in_line(st.emitted, cursor_local)
                     .unwrap_or(anchor);
+                p.id = st.emitted;
                 st.emitted += 1;
                 for (pos, offset) in p.pos.iter_mut().zip(anchor) {
                     *pos += offset;
                 }
                 st.particles.push(p);
+            }
+        }
+
+        if dt > 0.0 {
+            for one in &mut st.followed {
+                one.did_burst = true;
             }
         }
 
@@ -2650,7 +2742,8 @@ impl ParticleLayer {
                     "movement" => {
                         let grav = op.get_vec3("gravity").unwrap_or([0.0; 3]);
                         let drag = op.get_f32("drag").unwrap_or(0.0).max(0.0);
-                        let damp = (1.0 - drag * motion_dt).clamp(0.0, 1.0);
+                        // The speed override makes a particle slow, not its drag weak.
+                        let damp = (1.0 - drag * dt).clamp(0.0, 1.0);
                         #[allow(clippy::needless_range_loop)]
                         // Move, then slow down: the other way round, a particle with drag
                         // stopped earlier the longer the step was.
@@ -2753,13 +2846,11 @@ impl ParticleLayer {
                         }
                     }
                     "turbulence" => {
-                        let speed = op.get_f32("speedmin").unwrap_or(50.0);
-                        let scale = op.get_f32("scale").unwrap_or(0.01);
-                        let ts = op.get_f32("timescale").unwrap_or(1.0);
-                        let nx = (p.pos[1] * scale + sim_time * ts + p.seed * 13.7).sin();
-                        let ny = (p.pos[0] * scale - sim_time * ts + p.seed * 7.3).cos();
-                        p.vel[0] += nx * speed * motion_dt;
-                        p.vel[1] += ny * speed * motion_dt;
+                        let push = turbulence_push(op, p.pos, p.seed, sim_time);
+                        // Not `motion_dt`: moving applies the speed override already, and twice
+                        // it left slow particles going the way they were born.
+                        p.vel[0] += push[0] * dt;
+                        p.vel[1] += push[1] * dt;
                     }
                     "vortex" | "vortex_v2" => {
                         let cp_id = op.get_f32("controlpoint").unwrap_or(0.0).max(0.0) as u32;
@@ -2942,6 +3033,147 @@ impl ParticleLayer {
 
         // 3. Remove expired particles.
         st.particles.retain(|p| p.age < p.lifetime);
+        if self.follows {
+            let ParticleSimState {
+                particles,
+                followed,
+                ..
+            } = &mut *st;
+            for one in followed.iter_mut() {
+                one.count = 0;
+            }
+            for p in particles.iter() {
+                if let Ok(at) = followed.binary_search_by_key(&p.owner, |one| one.id) {
+                    followed[at].count += 1;
+                }
+            }
+        }
+    }
+
+    /// A new particle of emitter `idx`, around the place of the emitter.
+    fn spawn_from(&self, idx: usize, rng: &mut FastRng, sim_time: f32) -> LiveParticle {
+        let emitter = &self.emitters[idx];
+        let mut p = self.spawn_particle(emitter, rng, sim_time);
+        let (speed_min, speed_max) = self.emitter_speeds[idx];
+        if speed_min != 0.0 || speed_max != 0.0 {
+            // New particles leave the emitter center in a straight line, or head for it
+            // if the speed is negative (the beams of `magic_focus`, #166).
+            let (EmitterKind::SphereRandom { origin, .. } | EmitterKind::BoxRandom { origin, .. }) =
+                emitter;
+            let mut away: [f32; 3] = std::array::from_fn(|i| p.pos[i] - origin[i]);
+            if length3(away) < 1e-3 {
+                let theta = rng.range(0.0, TAU);
+                away = [theta.cos(), theta.sin(), 0.0];
+            }
+            let speed = rng.range(speed_min.min(speed_max), speed_min.max(speed_max))
+                / length3(away)
+                / self.object_scale.get();
+            for (vel, dir) in p.vel.iter_mut().zip(away) {
+                *vel += dir * speed;
+            }
+        }
+        p
+    }
+
+    /// Lets every copy of a system that follows emit for itself.
+    fn emit_for_followed(
+        &self,
+        st: &mut ParticleSimState,
+        idx: usize,
+        amount: f32,
+        anchor: [f32; 3],
+        sim_time: f32,
+    ) {
+        let burst = match &self.emitters[idx] {
+            EmitterKind::SphereRandom { instantaneous, .. }
+            | EmitterKind::BoxRandom { instantaneous, .. } => *instantaneous,
+        };
+        for one in st.followed.iter_mut().filter(|one| one.alive) {
+            one.emit_accum[idx] += amount;
+            let due = one.emit_accum[idx].floor();
+            one.emit_accum[idx] -= due;
+            let due = (due as usize).saturating_add(if one.did_burst { 0 } else { burst as usize });
+            let room = (self.each_max.saturating_sub(one.count))
+                .min(self.max_count.saturating_sub(st.particles.len()));
+            for _ in 0..due.min(room) {
+                let mut p = self.spawn_from(idx, &mut st.rng, sim_time);
+                for axis in 0..3 {
+                    p.pos[axis] += anchor[axis];
+                    // In world space it stays where it was born.
+                    if self.world_space {
+                        p.pos[axis] += one.pos[axis];
+                    }
+                }
+                p.owner = one.id;
+                p.id = st.emitted;
+                st.emitted += 1;
+                one.count += 1;
+                st.particles.push(p);
+            }
+        }
+    }
+
+    /// Tells a system that follows where the particles of its parent are now, in its own space and
+    /// in the order of their numbers.
+    fn follow(&self, targets: &[(u64, [f32; 3])]) {
+        let mut st = self.state.borrow_mut();
+        for one in &mut st.followed {
+            one.alive = false;
+        }
+        for &(id, pos) in targets {
+            match st.followed.binary_search_by_key(&id, |one| one.id) {
+                Ok(at) => {
+                    st.followed[at].alive = true;
+                    st.followed[at].pos = pos;
+                }
+                Err(at) => {
+                    // It appears as if it had run for its start time already.
+                    let emit_accum = self
+                        .emitters
+                        .iter()
+                        .map(|emitter| match emitter {
+                            EmitterKind::SphereRandom { rate, .. }
+                            | EmitterKind::BoxRandom { rate, .. } => {
+                                (rate * self.count_mult * self.starts_at).min(self.each_max as f32)
+                            }
+                        })
+                        .collect();
+                    st.followed.insert(
+                        at,
+                        Followed {
+                            id,
+                            pos,
+                            alive: true,
+                            emit_accum,
+                            did_burst: false,
+                            count: 0,
+                        },
+                    );
+                }
+            }
+        }
+        st.followed.retain(|one| one.alive || one.count > 0);
+    }
+
+    /// Its particles where they are seen, in the space of the system and in the order of `id`.
+    fn placed(&self) -> Vec<(u64, [f32; 3])> {
+        let st = self.state.borrow();
+        st.particles
+            .iter()
+            .map(|p| (p.id, self.shown_at(&st.followed, p)))
+            .collect()
+    }
+
+    /// Where a particle is seen: in a system that follows it is counted from the one it belongs to.
+    fn shown_at(&self, followed: &[Followed], p: &LiveParticle) -> [f32; 3] {
+        if !self.follows || self.world_space {
+            return p.pos;
+        }
+        followed
+            .binary_search_by_key(&p.owner, |one| one.id)
+            .map_or(p.pos, |at| {
+                std::array::from_fn(|i| p.pos[i] + followed[at].pos[i])
+            })
     }
 
     fn spawn_particle(
@@ -3107,7 +3339,7 @@ impl ParticleLayer {
             }
         }
 
-        if let Some(ov_c) = self.color_override {
+        if let Some(ov_c) = self.color_override.get() {
             // Preserve the preset's relative brightness (e.g. dimmed `magic_charge_rays` at ~0.55)
             // while replacing the hue with `instanceoverride.colorn`.
             let base_peak = color[0].max(color[1]).max(color[2]).clamp(0.0, 1.0);
@@ -3139,6 +3371,8 @@ impl ParticleLayer {
             frame_seed,
             orbit: None,
             share: (frame_seed % 1009) as f32 / 1009.0,
+            id: 0,
+            owner: 0,
         }
     }
 }
@@ -3212,6 +3446,24 @@ fn keep_distance(pos: &mut [f32; 3], center: [f32; 3], distance: f32) {
 fn velocity_turn(time: f32, phase: f32) -> f32 {
     let t = time + phase;
     ((t * 5.2).sin() * 0.85 + (t * 8.9 + 1.3).sin() * 0.15) * std::f32::consts::FRAC_PI_2
+}
+
+/// Push of a `turbulence` operator. Each particle has its own speed between `speedmin` and
+/// `speedmax` and its own place in the noise, up to `phasemax`; `mask` picks the axes.
+fn turbulence_push(op: &ParticleOperator, pos: [f32; 3], seed: f32, time: f32) -> [f32; 2] {
+    let slowest = op.get_f32("speedmin").unwrap_or(50.0);
+    let fastest = op.get_f32("speedmax").unwrap_or(slowest).max(slowest);
+    let speed = slowest + (fastest - slowest) * (seed * 91.7).fract().abs();
+    let scale = op.get_f32("scale").unwrap_or(0.01);
+    let first = op.get_f32("phasemin").unwrap_or(0.0);
+    let last = op.get_f32("phasemax").unwrap_or(first);
+    let phase = first + (last - first) * (seed * 37.3).fract().abs();
+    let t = time * op.get_f32("timescale").unwrap_or(1.0) + phase;
+    let mask = op.get_vec3("mask").unwrap_or([1.0; 3]);
+    [
+        (pos[1] * scale + t + seed * 13.7).sin() * speed * mask[0],
+        (pos[0] * scale - t + seed * 7.3).cos() * speed * mask[1],
+    ]
 }
 
 /// How many times its size a `spritetrail` particle is long, as Wallpaper Engine's shader has it.
@@ -3316,6 +3568,12 @@ fn catmull_rom_direction(a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3], t: 
     })
 }
 
+/// Whether the preset lists its renderers and there are none. A preset without the list is drawn.
+fn has_empty_renderer(json: &str) -> bool {
+    serde_json::from_str::<Value>(json.trim_start_matches('\u{feff}'))
+        .is_ok_and(|preset| matches!(&preset["renderer"], Value::Array(list) if list.is_empty()))
+}
+
 fn parse_renderer(entries: &[ParticleEntry]) -> RendererKind {
     for r in entries {
         if r.name.eq_ignore_ascii_case("spritetrail") {
@@ -3412,6 +3670,23 @@ fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [f32; 3] {
         (c, 0.0, x)
     };
     [r + m, g + m, b + m]
+}
+
+/// Draws the particles of a flat scene as a camera `camera_z` in front of its middle sees them:
+/// what is nearer grows and moves away from the middle. Measured in Wallpaper Engine with dots at
+/// known places: the depth is that in the scene, with the place and the scale of the object.
+fn perspective_onto_scene(frame: &ParticleFrameContext, camera_z: f32) -> [f32; 16] {
+    let [x, y, _] = frame.eye_position;
+    // The depth buffer sees all of them where their object is.
+    let depth = frame.model[14];
+    let nearer = -1.0 / camera_z;
+    let mut to_scene = [0.0; 16];
+    to_scene[0] = 1.0;
+    to_scene[5] = 1.0;
+    to_scene[8..12].copy_from_slice(&[x * nearer, y * nearer, depth * nearer, nearer]);
+    to_scene[14] = depth;
+    to_scene[15] = 1.0;
+    to_scene
 }
 
 fn mat4_mul(a: [f32; 16], b: [f32; 16]) -> [f32; 16] {
@@ -3520,6 +3795,43 @@ fn mat4_trs(origin: [f32; 3], angles: [f32; 3], scale: [f32; 3]) -> [f32; 16] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Dots measured in Wallpaper Engine on a scene of 3840 by 2160: where they are, how large
+    /// their object is, and how far from the middle of the screen they show.
+    #[test]
+    fn perspective_particles_show_where_wallpaper_engine_shows_them() {
+        let dots = [
+            (95.0, [960.0, 1080.0, 0.0], 1.0, 400.0, [-1610.2, 0.0]),
+            (95.0, [2880.0, 1080.0, 0.0], 2.0, 200.0, [1610.6, 0.0]),
+            (95.0, [1920.0, 1700.0, 300.0], 1.0, 0.0, [0.0, 889.4]),
+            (50.0, [960.0, 540.0, 0.0], 0.5, 900.0, [-1191.2, -669.2]),
+            (50.0, [1700.0, 1000.0, 0.0], 0.5, 1900.0, [-373.2, -135.2]),
+        ];
+        for (fov, origin, scale, z, shown) in dots {
+            let frame = ParticleFrameContext {
+                mvp: [0.0; 16],
+                model: mat4_trs(origin, [0.0; 3], [scale; 3]),
+                vp: [0.0; 16],
+                eye_position: [1920.0, 1080.0, 1.0],
+                view_right: [1.0, 0.0, 0.0],
+                view_up: [0.0, 1.0, 0.0],
+                view_forward: [0.0, 0.0, -1.0],
+                cursor_world: None,
+            };
+            let camera_z = 1080.0 / (fov * 0.5_f32).to_radians().tan();
+            let to_scene = mat4_mul(perspective_onto_scene(&frame, camera_z), frame.model);
+            let at = |row: usize| to_scene[8 + row] * z + to_scene[12 + row];
+            for axis in 0..2 {
+                let from_middle = at(axis) / at(3) - frame.eye_position[axis];
+                let wanted = shown[axis];
+                assert!(
+                    (from_middle - wanted).abs() < 3.0,
+                    "{fov} {origin:?}: {from_middle} instead of {wanted}"
+                );
+            }
+            assert!((at(2) / at(3) - origin[2]).abs() < 0.1);
+        }
+    }
 
     #[test]
     fn a_parsed_operator_answers_like_the_preset_entry() {
@@ -3648,6 +3960,21 @@ mod tests {
             .fold((0.0f32, 0.0f32), |(l, h), &t| (l.min(t), h.max(t)));
         assert!(low < -1.2 && high > 1.2, "{low} {high}");
         assert!(low >= -std::f32::consts::FRAC_PI_2 && high <= std::f32::consts::FRAC_PI_2);
+    }
+
+    #[test]
+    fn turbulence_keeps_to_its_mask_and_gives_each_particle_its_own_push() {
+        let entry: ParticleEntry = serde_json::from_str(
+            r#"{"name":"turbulence","mask":"1 0 0","phasemax":800,"speedmin":100,"speedmax":250}"#,
+        )
+        .unwrap();
+        let op = ParticleOperator::new(&entry);
+        let pushes: Vec<[f32; 2]> = (0..200)
+            .map(|i| turbulence_push(&op, [0.0; 3], i as f32 / 200.0, 1.0))
+            .collect();
+        assert!(pushes.iter().all(|p| p[1] == 0.0 && p[0].abs() <= 250.0));
+        // Both ways, and some faster than `speedmin`.
+        assert!(pushes.iter().any(|p| p[0] > 150.0) && pushes.iter().any(|p| p[0] < -150.0));
     }
 
     #[test]

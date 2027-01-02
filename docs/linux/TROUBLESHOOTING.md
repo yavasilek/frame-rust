@@ -19,15 +19,15 @@ all of it.
 | **The frame-rust GNOME extension is turned off.** | The extension is installed but off. This is normal after the first install. | Press **Enable** in the notice. |
 | **Log out and back in to finish setup.** | GNOME has not loaded the new extension yet. | Log out and back in. |
 | **All GNOME extensions are switched off...** | The master switch for extensions is off. | Open the **Extensions** app and turn extensions on. |
-| **Wallpapers need the frame-rust GNOME extension...** | The extension files are missing. | Install the `.deb` again, then log out and back in. |
+| **Wallpapers need the frame-rust GNOME extension...** | The extension files are missing. | Install the package again, then log out and back in. |
 | **...does not support this GNOME version.** | Your GNOME is older than 46 or newer than 51. | Look for a newer frame-rust release. |
 | **GNOME could not load the frame-rust extension...** | The extension failed. | Open the **Extensions** app for details, then log out and back in. |
 | **Wallpaper failed:** followed by a line about the GNOME extension | As above. The message says which case it is. | Do what the message says, for example press **Enable** in the notice. |
 | Terminal error that mentions `GNOME Shell extension is not ready` | As above, including a GNOME version the extension does not support. | See [GNOME.md](GNOME.md#troubleshooting). |
 | `Plasma wallpaper compositor did not respond during startup` | Frame tried the available plugin connections but could not reach a working display in time. | Check that **Frame** is selected on the target display in [Desktop and Wallpaper](USER_GUIDE.md#kde-plasma-6), then reapply the wallpaper. If the error persists, log out and back in. |
 | Wayland connection error when running under X11 | Frame needs a Wayland session. | Log in to a Wayland session. |
-| Worker error about `libmpv` | The video library is missing. | `sudo apt install libmpv2` |
-| Worker error `web wallpapers need the WebKit sandbox...` | The sandbox for web wallpapers cannot start. | `sudo apt install bubblewrap xdg-dbus-proxy`. Your system must also allow unprivileged user namespaces. |
+| Worker error about `libmpv` | The video library is missing. | Ubuntu: `sudo apt install libmpv2`. Fedora: `sudo dnf5 install mpv-libs`. |
+| Worker error `web wallpapers need the WebKit sandbox...` | The sandbox for web wallpapers cannot start. | `sudo apt install bubblewrap xdg-dbus-proxy` (Fedora: `sudo dnf5 install bubblewrap xdg-dbus-proxy`). Your system must also allow unprivileged user namespaces. |
 | Worker error `Application wallpapers are not supported...` | `.exe` wallpapers cannot run on Linux. | Choose another wallpaper. |
 | A wallpaper is gone from the library | Its file or folder was moved or deleted. frame-rust usually does not copy files. | Put it back, or add it again. |
 | A scene looks wrong or empty | Many Workshop scenes need the Wallpaper Engine assets. | Set **Settings**, **Library & System**, **Wallpaper Engine assets folder**. |
@@ -60,7 +60,8 @@ If something on the desktop starts to flicker, delete that file and restart Plas
 |---|---|---|
 | A scene freezes or does not follow after you change the monitor layout | GNOME stopped updating the wallpaper window. The app replaces the window by itself within a few seconds. | If it stays stuck, press **Reload** and report it. |
 | The wallpaper stops updating for a few seconds when you plug in a monitor | frame-rust waits for the new window. It waits at most 5 seconds. | Wait. |
-| The normal GNOME background shows in the Activities overview | Known limit. | None. |
+| The normal GNOME background shows in the Activities overview | An older version of the extension is still loaded. | Log out and in after updating. |
+| The wallpaper stands still in the Activities overview | On purpose, to save CPU. It plays on when the overview closes. | None. |
 | Right-clicking the desktop does nothing | Known limit: the wallpaper is where the background received clicks. | Keep Ubuntu's desktop icons on; their menu still works. |
 | A strip of normal background at the bottom (GNOME 46) | Known limit of GNOME 46. | None. |
 | A window called `frame-rust-wallpaper@...` shows in Alt-Tab | The extension is off or was just restarted. | Turn the extension on. If it stays, quit and reopen frame-rust. |
@@ -80,8 +81,8 @@ To test sound capture, play some music and run `frame-tools probe-audio --second
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| The wallpaper is paused when you do not expect it | A window is maximized or fullscreen on that display, or a power or application rule applies. | Check **Settings**, **Playback & Rules**, and the Pause button. |
-| It keeps playing under a large window | Only maximized (both directions) or fullscreen windows pause it. | Maximize the window, or add an application rule. |
+| The wallpaper is paused when you do not expect it | A window is maximized or fullscreen on that display, **Pause while an app is in use** is on, or a power or application rule applies. | Check **Settings**, **Playback & Rules**, and the Pause button. |
+| It keeps playing under a large window | Only maximized (both directions) or fullscreen windows pause it. | Maximize the window, add an application rule, or turn on **Pause while an app is in use**. |
 | Clicking the wallpaper does nothing | Clicks are not passed to wallpapers on Linux. | None. |
 
 ## High processor, memory or battery use
@@ -107,7 +108,7 @@ To test sound capture, play some music and run `frame-tools probe-audio --second
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| Ctrl+Alt+P, M, N do nothing | They need GNOME 48 or newer and your confirmation. Another program may use the same keys. | Check **Enable global shortcuts**, and accept GNOME's question. |
+| Ctrl+Alt+P, M, N, B do nothing | They need GNOME 48 or newer and your confirmation, or keys bound in Hyprland's settings. Another program may use the same keys. | Check **Enable global shortcuts**, and accept GNOME's question. On Hyprland, add the lines shown under the shortcuts in Settings. |
 | No tray icon | The panel may hide the icon or the tray service may be unavailable. | Launch frame-rust again to reopen the window. On Plasma, check the hidden tray icons. On GNOME, enable AppIndicator in **Extensions**. |
 | The window opens despite `--minimized` | Neither the tray nor a second launch could bring the window back, so Frame opened it at startup. | Check that the desktop session is running and the tray is available, then relaunch Frame. |
 | The window closed but the wallpaper keeps running | This is **Minimize to system tray on close**. | Use the tray icon, or open frame-rust again. To quit: **Settings**, **Library & System**, **Quit frame-rust**. |
@@ -116,9 +117,13 @@ To test sound capture, play some music and run `frame-tools probe-audio --second
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| YouTube download or stream fails | `yt-dlp` is missing or too old. | `sudo apt install yt-dlp`, or get the current version with `pipx install yt-dlp`. |
+| YouTube download or stream fails | `yt-dlp` is missing or too old. | Ubuntu: `sudo apt install yt-dlp`. Fedora: `sudo dnf5 install yt-dlp`. Or get the current version with `pipx install yt-dlp`. |
 | A Wallsflow wallpaper has no download button | Wallsflow is browse only. | Download it on the site, then **Import** the file. |
 | A `.rar` file does not import | Not supported. | Unpack it yourself, then add the folder. |
+
+A "bot verification" error is YouTube refusing the connection. You can reproduce it outside the
+app with `yt-dlp -F <url>`. `yt-dlp` also wants a JavaScript runtime: it enables only Deno by
+default, and Fedora 44 does not package Deno.
 
 ## Logs and settings
 
@@ -152,7 +157,7 @@ wallpapers stay.
 Report at <https://github.com/yavasilek/frame-rust/issues>. Include:
 
 - Your Ubuntu (or other system) version and GNOME version (`gnome-shell --version`).
-- The frame-rust version (`dpkg -s frame-rust | grep Version`).
+- The frame-rust version (`dpkg -s frame-rust | grep Version`, or `rpm -q frame-rust` on Fedora).
 - Your graphics card, and the number and layout of your displays.
 - The wallpaper type, what you did, what you expected and what happened.
 - The relevant lines of the logs.

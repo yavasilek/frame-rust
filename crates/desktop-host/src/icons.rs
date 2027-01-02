@@ -58,6 +58,58 @@ pub fn set_desktop_icons_visible(visible: bool) {
     }
 }
 
+/// The taskbar of the main display and those of the others.
+fn taskbars() -> Vec<HWND> {
+    let mut found: Vec<HWND> = child_of(None, None, w!("Shell_TrayWnd"))
+        .into_iter()
+        .collect();
+    let mut last = None;
+    while let Some(next) = child_of(None, last, w!("Shell_SecondaryTrayWnd")) {
+        found.push(next);
+        last = Some(next);
+    }
+    found
+}
+
+/// Whether any taskbar is showing. One that Windows itself slides away counts as showing.
+#[must_use]
+pub fn taskbar_visible() -> bool {
+    // SAFETY: The handles were just looked up; a window gone since then reads as not visible.
+    taskbars()
+        .into_iter()
+        .any(|bar| unsafe { IsWindowVisible(bar) }.as_bool())
+}
+
+/// Shows or hides every taskbar. Explorer brings them back when it restarts.
+pub fn set_taskbar_visible(visible: bool) {
+    for bar in taskbars() {
+        // SAFETY: Asynchronous, so a hung Explorer cannot block the caller.
+        unsafe {
+            let _ = ShowWindowAsync(bar, if visible { SW_SHOWNA } else { SW_HIDE });
+        }
+    }
+}
+
+/// What the marker file of the idle hiding says is hidden: empty means the icons, as it did when
+/// there was nothing else to hide.
+pub const MARKER_TASKBAR: &str = "taskbar";
+/// The icons and the taskbar.
+pub const MARKER_BOTH: &str = "icons taskbar";
+
+/// Shows again what a marker file left by an earlier run says is hidden, and removes the file.
+pub fn undo_marker(marker: &std::path::Path) {
+    let Ok(hidden) = std::fs::read_to_string(marker) else {
+        return;
+    };
+    if hidden != MARKER_TASKBAR {
+        set_desktop_icons_visible(true);
+    }
+    if hidden.contains(MARKER_TASKBAR) {
+        set_taskbar_visible(true);
+    }
+    let _ = std::fs::remove_file(marker);
+}
+
 /// Time since the last keyboard or mouse input in this session.
 #[must_use]
 pub fn input_idle_time() -> Duration {
@@ -96,5 +148,20 @@ mod tests {
     fn idle_time_is_short_of_the_uptime_and_a_missing_process_is_not_waited_for() {
         assert!(input_idle_time() < Duration::from_secs(60 * 60 * 24 * 49));
         wait_for_process_exit(u32::MAX - 3);
+    }
+
+    #[test]
+    #[ignore = "hides the real taskbar for a moment"]
+    fn the_marker_brings_the_taskbar_back() {
+        let wait = || std::thread::sleep(Duration::from_millis(400));
+        let marker = std::env::temp_dir().join(format!("frame-taskbar-{}", std::process::id()));
+        assert!(taskbar_visible());
+        std::fs::write(&marker, MARKER_TASKBAR).unwrap();
+        set_taskbar_visible(false);
+        wait();
+        let hidden = !taskbar_visible();
+        undo_marker(&marker);
+        wait();
+        assert!(hidden && taskbar_visible() && !marker.exists());
     }
 }

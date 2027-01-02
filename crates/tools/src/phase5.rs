@@ -201,6 +201,8 @@ pub(crate) fn cmd_run_app(args: &[String]) -> Result<(), String> {
     let mut last_pause_check = Instant::now();
     let mut manual_paused = false;
     let mut was_paused = false;
+    // There is no volume to change here, but unread changes would fill the manager's pipe.
+    let _live_sound = crate::live_sound::LiveSound::start(args);
 
     while !stop_flag.load(Ordering::Acquire) {
         if let Some(limit) = max_seconds
@@ -212,6 +214,8 @@ pub(crate) fn cmd_run_app(args: &[String]) -> Result<(), String> {
         if let Some(ref mut t) = tray {
             for cmd in t.poll_commands() {
                 match cmd {
+                    #[cfg(target_os = "linux")]
+                    TrayCommand::PreviousWallpaper | TrayCommand::OpenRecent(_) => {}
                     TrayCommand::OpenUi
                     | TrayCommand::NextWallpaper
                     | TrayCommand::NextPlaylist => {}
@@ -524,6 +528,12 @@ pub(crate) fn cmd_run_wallpaper(args: &[String]) -> Result<(), String> {
             let mut music_args = Vec::new();
             music_args.push("--fps".into());
             music_args.push(fps.to_string());
+            for flag in ["--music-background-wallpaper", "--we-assets", "--config"] {
+                if let Some(value) = parse_str_flag(flag_args, flag) {
+                    music_args.push(flag.into());
+                    music_args.push(value.to_string());
+                }
+            }
             if explicit_mon.is_none()
                 && !has_flag(flag_args, "--span")
                 && settings.display_mode != "span"
@@ -605,6 +615,16 @@ pub(crate) fn cmd_run_wallpaper(args: &[String]) -> Result<(), String> {
             if excl_browsers {
                 music_args.push("--exclude-browsers".into());
             }
+            let hd_covers_on = if has_flag(flag_args, "--fetch-hd-covers") {
+                true
+            } else if has_flag(flag_args, "--no-hd-covers") {
+                false
+            } else {
+                settings.music.fetch_hd_covers
+            };
+            if hd_covers_on {
+                music_args.push("--fetch-hd-covers".into());
+            }
             let ctrl_on = if has_flag(flag_args, "--no-controls") {
                 false
             } else if has_flag(flag_args, "--controls") {
@@ -674,6 +694,7 @@ fn forward_common_flags(src: &[String], dst: &mut Vec<String>) {
         "--no-tray",
         "--devtools",
         "--span",
+        frame_scene::LIVE_CHANGES_FLAG,
     ] {
         if has_flag(src, flag) {
             dst.push(flag.into());

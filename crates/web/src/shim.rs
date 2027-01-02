@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 
 use frame_scene::WallpaperProject;
+use frame_scene::lively::{LivelyKind, LivelyPage};
 use serde_json::{Map, Value};
 
 use crate::error::{Result, WebError};
@@ -518,6 +519,27 @@ pub fn build_preload_shim_js_with_options(
   }});
 
   // The element under the cursor, as a real click would find it (also inside open shadow roots).
+  // What is under a point, looked up inside the page's own frames too, which count from their own
+  // corner. `x` and `y` are given back in the coordinates of the frame that holds `el`.
+  function __hitAt(x, y) {{
+    let el = __elementAt(x, y);
+    let view = window;
+    try {{
+      while (el.tagName === "IFRAME" && el.contentDocument) {{
+        const box = el.getBoundingClientRect();
+        const inX = x - box.left - el.clientLeft;
+        const inY = y - box.top - el.clientTop;
+        const inner = el.contentDocument.elementFromPoint(inX, inY);
+        if (!inner) break;
+        view = el.contentWindow;
+        x = inX;
+        y = inY;
+        el = inner;
+      }}
+    }} catch (_) {{}}
+    return {{ el: el, view: view, x: x, y: y }};
+  }}
+
   function __elementAt(x, y) {{
     let el = document.elementFromPoint(x, y);
     while (el && el.shadowRoot) {{
@@ -719,9 +741,13 @@ pub fn build_preload_shim_js_with_options(
       }}));
     }},
     dispatchMouseButton: function(physX, physY, isDown) {{
-      const clientX = physX / __nativeDpr;
-      const clientY = physY / __nativeDpr;
-      const hit = __elementAt(clientX, clientY);
+      const found = __hitAt(physX / __nativeDpr, physY / __nativeDpr);
+      const clientX = found.x;
+      const clientY = found.y;
+      const hit = found.el;
+      // A frame has event types of its own.
+      const PointerEvent = found.view.PointerEvent;
+      const MouseEvent = found.view.MouseEvent;
       const pressed = state.pressTarget && state.pressTarget.isConnected ? state.pressTarget : null;
       const target = isDown ? hit : (pressed || hit);
       if (isDown) {{
@@ -797,6 +823,29 @@ pub fn build_preload_shim_js_with_options(
     }}
   }}
 
+  // Pages measure their pictures as soon as they are ready. Wallpaper Engine reads them straight from
+  // the disk, so by then their size is known; here a large one is still on its way, and a scroll
+  // painting took itself for empty and stood still (#248). "Ready" waits for the sizes, not for long.
+  window.addEventListener("DOMContentLoaded", function(event) {{
+    if (!event.isTrusted || event.target !== document) return;
+    const unknown = Array.prototype.filter.call(document.images, function(img) {{
+      return !img.complete && !img.naturalWidth && img.loading !== "lazy"
+        && img.src.indexOf(location.origin + "/") === 0;
+    }});
+    if (!unknown.length) return;
+    event.stopImmediatePropagation();
+    const until = performance.now() + 2000;
+    (function check() {{
+      if (performance.now() < until && unknown.some(function(img) {{
+        return !img.complete && !img.naturalWidth;
+      }})) {{
+        setTimeout(check, 8);
+        return;
+      }}
+      document.dispatchEvent(new Event("DOMContentLoaded", {{ bubbles: true }}));
+    }})();
+  }}, true);
+
   // Notify host once the document finishes parsing so Rust knows the bridge is live.
   document.addEventListener("DOMContentLoaded", function() {{
     if (window.ipc && typeof window.ipc.postMessage === "function") {{
@@ -811,6 +860,116 @@ pub fn build_preload_shim_js_with_options(
 "#
     )
 }
+
+/// Runs after the shim, for a page made for Lively Wallpaper: hands on settings, sound, the song
+/// and pauses in the way such a page expects them (`docs/formats/lively.md`).
+#[must_use]
+pub fn build_lively_js(page: &LivelyPage) -> String {
+    let properties: Vec<Value> = page
+        .properties
+        .iter()
+        .map(|(name, kind)| match kind {
+            LivelyKind::Plain => serde_json::json!([name, "plain"]),
+            LivelyKind::Color => serde_json::json!([name, "color"]),
+            LivelyKind::Index => serde_json::json!([name, "index"]),
+            LivelyKind::File(folder) => serde_json::json!([name, "file", folder]),
+        })
+        .collect();
+    LIVELY_JS
+        .replace("__PROPERTIES__", &Value::Array(properties).to_string())
+        .replace("__AUDIO__", &page.audio.to_string())
+        .replace("__SONG__", &page.now_playing.to_string())
+        .replace("__PAUSE__", &page.pause_events.to_string())
+}
+
+const LIVELY_JS: &str = r##"
+;(function() {
+  if (window.__frameLively) return;
+  window.__frameLively = true;
+  const order = __PROPERTIES__;
+
+  function color(value) {
+    const text = String(value);
+    if (text.startsWith("#")) return text;
+    const parts = text.trim().split(/[\s,]+/).map(Number);
+    return "#" + [0, 1, 2].map(function(i) {
+      const byte = Math.round(Math.min(1, Math.max(0, parts[i] || 0)) * 255);
+      return byte.toString(16).padStart(2, "0");
+    }).join("");
+  }
+
+  function given(kind, folder, value) {
+    if (kind === "color") return color(value);
+    if (kind === "index") return Number(value) || 0;
+    if (kind === "file") return value ? folder + "/" + value : null;
+    return value;
+  }
+
+  window.wallpaperPropertyListener = {
+    applyUserProperties: function(changed) {
+      if (typeof livelyPropertyListener !== "function") return;
+      for (const [name, kind, folder] of order) {
+        if (!Object.prototype.hasOwnProperty.call(changed, name)) continue;
+        try {
+          livelyPropertyListener(name, given(kind, folder, changed[name].value));
+        } catch (err) {
+          console.error("[frame-web] livelyPropertyListener error:", err);
+        }
+      }
+    },
+    setPaused: function(paused) {
+      if (__PAUSE__ && typeof livelyWallpaperPlaybackChanged === "function") {
+        livelyWallpaperPlaybackChanged(JSON.stringify({ IsPaused: paused }));
+      }
+    },
+  };
+
+  if (__AUDIO__) {
+    // Ours is 64 bands for the left and 64 for the right; theirs 128 from low to high.
+    const bands = new Array(128).fill(0);
+    window.wallpaperRegisterAudioListener(function(both) {
+      if (typeof livelyAudioListener !== "function") return;
+      for (let i = 0; i < 64; i++) {
+        const here = (both[i] + both[i + 64]) / 2;
+        const next = i < 63 ? (both[i + 1] + both[i + 65]) / 2 : here;
+        bands[i * 2] = here;
+        bands[i * 2 + 1] = (here + next) / 2;
+      }
+      livelyAudioListener(bands);
+    });
+  }
+
+  if (__SONG__) {
+    let song = null;
+    let cover = null;
+    let playing = false;
+    let waiting = 0;
+    // Title, cover and state come one after the other.
+    const tell = function() {
+      clearTimeout(waiting);
+      waiting = setTimeout(function() {
+        if (typeof livelyCurrentTrack !== "function") return;
+        const track = playing && song ? {
+          Title: song.title, Artist: song.artist, Subtitle: song.subTitle,
+          AlbumTitle: song.albumTitle, AlbumArtist: song.albumArtist, AlbumTrackCount: 0,
+          TrackNumber: 0, PlaybackType: "Music",
+          Genres: song.genres ? String(song.genres).split(/,\s*/) : [], Thumbnail: cover,
+        } : null;
+        livelyCurrentTrack(JSON.stringify(track));
+      }, 60);
+    };
+    window.wallpaperRegisterMediaPropertiesListener(function(e) { song = e; tell(); });
+    window.wallpaperRegisterMediaThumbnailListener(function(e) {
+      cover = e.thumbnail ? String(e.thumbnail).replace(/^data:[^,]*,/, "") : null;
+      tell();
+    });
+    window.wallpaperRegisterMediaPlaybackListener(function(e) {
+      playing = e.state !== window.wallpaperMediaIntegration.PLAYBACK_STOPPED;
+      tell();
+    });
+  }
+})();
+"##;
 
 /// Coerces stringified `project.json` property defaults (e.g. `"value": "true"` for `type: "bool"`,
 /// `"value": "150"` for `type: "slider"`) into the native JS JSON types expected by Wallpaper Engine
@@ -1029,6 +1188,9 @@ mod tests {
         assert!(shim.contains("crossOriginIframe"));
         // Events must reach what is under the cursor, not whatever registered a listener last.
         assert!(shim.contains("elementFromPoint"));
+        // Also inside the frames of the page, and "ready" waits for the size of its pictures.
+        assert!(shim.contains("contentDocument.elementFromPoint"));
+        assert!(shim.contains("naturalWidth"));
 
         let samples = [0.25f32; 128];
         let audio_js = build_audio_dispatch_js(&samples);
@@ -1047,6 +1209,22 @@ mod tests {
         assert!(scaled.contains("state.pauseIntervals"));
         assert!(scaled.contains("visibilitychange"));
         assert!(scaled.contains("__frameAudioContexts"));
+    }
+
+    #[test]
+    fn a_lively_page_gets_only_what_it_asks_for() {
+        let page = LivelyPage {
+            properties: vec![
+                ("tint".into(), LivelyKind::Color),
+                ("img".into(), LivelyKind::File("textures".into())),
+            ],
+            audio: true,
+            ..LivelyPage::default()
+        };
+        let js = build_lively_js(&page);
+        assert!(js.contains(r#"[["tint","color"],["img","file","textures"]]"#));
+        assert!(js.contains("if (true) {") && js.contains("if (false) {"));
+        assert!(!js.contains("__AUDIO__") && !js.contains("__PROPERTIES__"));
     }
 
     #[test]

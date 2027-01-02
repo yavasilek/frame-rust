@@ -10,10 +10,13 @@
       visualizerEnabled: true,
       visualizerStyle: "bars",
       backdropStyle: "blur",
+      backgroundPath: null,
+      backgroundWallpaperPath: null,
       showAlbumArt: true,
       showTrackInfo: true,
       showProgress: true,
       excludeBrowsers: false,
+      fetchHdCovers: false,
       showControls: true,
     },
   };
@@ -137,16 +140,28 @@
 
   function renderLibrary(items) {
     const select = el("music-library");
-    const path = musicState.config.backgroundPath;
+    const path = musicState.config.backgroundWallpaperPath || musicState.config.backgroundPath;
     select.replaceChildren(new Option(t("music.builtInBackground", "Built-in background"), ""));
+    const pictures = document.createElement("optgroup");
+    pictures.label = t("music.libraryPictures", "Pictures from your library");
+    const scenes = document.createElement("optgroup");
+    scenes.label = t("music.liveWallpapers", "Wallpaper Engine scenes");
     for (const item of items || []) {
       const file = item.musicBackgroundFile || item.path;
       if (/\.(png|jpe?g|webp)$/i.test(file)) {
-        select.add(new Option(item.title, file));
+        pictures.appendChild(new Option(item.title, file));
+      } else if (item.musicBackgroundFile && file !== item.path && item.wallpaperType === "Scene") {
+        const option = new Option(item.title, item.path);
+        option.dataset.musicKind = "wallpaper";
+        scenes.appendChild(option);
       }
     }
+    if (pictures.children.length) select.appendChild(pictures);
+    if (scenes.children.length) select.appendChild(scenes);
     if (path && !Array.from(select.options).some(o => o.value === path)) {
-      select.add(new Option(path.split(/[\\/]/).pop(), path));
+      const option = new Option(path.split(/[\\/]/).pop(), path);
+      if (musicState.config.backgroundWallpaperPath) option.dataset.musicKind = "wallpaper";
+      select.add(option);
     }
     select.value = path || "";
   }
@@ -161,7 +176,7 @@
   function renderMusicUi() {
     const c = musicState.config;
     el("music-custom").hidden = !c.backgroundPath;
-    el("music-library").value = c.backgroundPath || "";
+    el("music-library").value = c.backgroundWallpaperPath || c.backgroundPath || "";
     for (const [id, key] of Object.entries(adjustments)) {
       const slider = el("music-" + id);
       if (c[key] != null) slider.value = c[key];
@@ -169,20 +184,32 @@
     }
     renderPivot("music-source-pivot", "data-music-source", c.sourceFilter);
     renderPivot("music-viz-style-pivot", "data-music-viz-style", c.visualizerStyle);
-    renderPivot("music-backdrop-pivot", "data-music-backdrop", c.backdropStyle);
+    renderPivot("music-backdrop-pivot", "data-music-backdrop",
+      c.backgroundWallpaperPath || c.backgroundPath ? null : c.backdropStyle);
 
     const vizChk = el("music-viz-enabled");
     const artChk = el("music-show-art");
     const infoChk = el("music-show-info");
     const progChk = el("music-show-progress");
     const exclChk = el("music-exclude-browsers");
+    const hdCoversChk = el("music-fetch-hd-covers");
     const ctrlChk = el("music-show-controls");
     if (vizChk) vizChk.checked = Boolean(c.visualizerEnabled);
     if (artChk) artChk.checked = Boolean(c.showAlbumArt);
     if (infoChk) infoChk.checked = Boolean(c.showTrackInfo);
     if (progChk) progChk.checked = Boolean(c.showProgress);
     if (exclChk) exclChk.checked = Boolean(c.excludeBrowsers);
+    if (hdCoversChk) hdCoversChk.checked = Boolean(c.fetchHdCovers);
     if (ctrlChk) ctrlChk.checked = Boolean(c.showControls);
+
+    const hdCoversRow = el("music-fetch-hd-covers-row");
+    if (hdCoversRow) {
+      const usesArt =
+        Boolean(c.showAlbumArt) ||
+        (!c.backgroundWallpaperPath &&
+          (c.backdropStyle === "blur" || c.backdropStyle === "gradient"));
+      hdCoversRow.classList.toggle("is-disabled", !usesArt);
+    }
 
     const exclRow = el("music-exclude-browsers-row");
     if (exclRow) exclRow.classList.toggle("is-disabled", c.sourceFilter !== "all");
@@ -256,8 +283,10 @@
       if (!btn) return;
       const next = btn.getAttribute(attrName);
       if (!next) return;
-      if (field === "backdropStyle" && musicState.config.backgroundPath) {
+      if (field === "backdropStyle" &&
+          (musicState.config.backgroundPath || musicState.config.backgroundWallpaperPath)) {
         musicState.config.backgroundPath = null;
+        musicState.config.backgroundWallpaperPath = null;
       } else if (musicState.config[field] === next) return;
       musicState.config[field] = next;
       saveMusicSettings();
@@ -269,7 +298,14 @@
       post({ cmd: "pickMusicBackground", music: { ...musicState.config } });
     });
     el("music-library").addEventListener("change", event => {
-      musicState.config.backgroundPath = event.target.value || null;
+      const option = event.target.selectedOptions[0];
+      if (option && option.dataset.musicKind === "wallpaper") {
+        musicState.config.backgroundWallpaperPath = event.target.value || null;
+        musicState.config.backgroundPath = null;
+      } else {
+        musicState.config.backgroundPath = event.target.value || null;
+        musicState.config.backgroundWallpaperPath = null;
+      }
       saveMusicSettings();
     });
     for (const [id, key] of Object.entries(adjustments)) {
@@ -289,6 +325,7 @@
       ["music-show-info", "showTrackInfo"],
       ["music-show-progress", "showProgress"],
       ["music-exclude-browsers", "excludeBrowsers"],
+      ["music-fetch-hd-covers", "fetchHdCovers"],
       ["music-show-controls", "showControls"],
     ];
     for (const [id, field] of toggles) {

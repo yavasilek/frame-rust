@@ -15,8 +15,8 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::os::fd::BorrowedFd;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -50,6 +50,9 @@ const WAIT_SLICE: Duration = Duration::from_millis(50);
 /// screen lock) is back within milliseconds.
 const ABSENCE_GRACE: Duration = Duration::from_secs(1);
 
+/// The manager pauses the entire worker process. Its stdin reader runs on another thread.
+static MANUAL_PAUSE: AtomicBool = AtomicBool::new(false);
+
 /// Set once any host's Wayland connection has failed.
 static CONNECTION_LOST: AtomicBool = AtomicBool::new(false);
 
@@ -81,6 +84,7 @@ pub struct DesktopHost {
     last_cursor_report: Option<(i32, i32, i32)>,
     cursor_watch: Option<CursorWatch>,
     pause_states: Arc<HashMap<String, PauseReason>>,
+    manual_pause: bool,
     app_rule_mute: bool,
     window_mute: bool,
     /// Names of the last focused application, so `/proc` is read once per focus change.
@@ -172,6 +176,7 @@ impl DesktopHost {
             retired: Vec::new(),
             stage: stage_monitors(&layout, &monitors),
             pause_states: Arc::default(),
+            manual_pause: false,
             app_rule_mute: false,
             window_mute: false,
             foreground_names: None,
@@ -208,6 +213,15 @@ impl DesktopHost {
     #[must_use]
     pub const fn embed_target(&self) -> &DesktopEmbedTarget {
         &self.target
+    }
+
+    /// Requests a manual pause or resume for this worker.
+    pub fn set_manual_pause(paused: bool) {
+        MANUAL_PAUSE.store(paused, Ordering::Relaxed);
+    }
+
+    fn manual_pause_pending(&self) -> bool {
+        MANUAL_PAUSE.load(Ordering::Relaxed) != self.manual_pause
     }
 
     /// Returns the last evaluated per-monitor pause states.
@@ -311,7 +325,10 @@ impl DesktopHost {
         }
         let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
         loop {
-            if self.system.pending() || self.backend.window_state_pending() {
+            if self.manual_pause_pending()
+                || self.system.pending()
+                || self.backend.window_state_pending()
+            {
                 return;
             }
             // Errors resurface in the next dispatch, which reports them as `quit_requested`.
@@ -426,7 +443,11 @@ impl DesktopHost {
         // Discard input arriving while the previous policy was paused, including
         // the poll that resumes rendering.
         self.sanitize_pointer_input();
-        if check_pause_now || signals_changed || !out.topology_diff.is_empty() {
+        if check_pause_now
+            || self.manual_pause_pending()
+            || signals_changed
+            || !out.topology_diff.is_empty()
+        {
             self.refresh_pause_states();
         }
         self.sanitize_pointer_input();
@@ -634,53 +655,39 @@ impl DesktopHost {
     /// Re-evaluates the pause states and the app-rule mute from the cached signals.
     fn refresh_pause_states(&mut self) {
         let (shell, workspace_aware) = self.window_state();
+        let policy = &self.config.pause_policy;
         let app = shell
             .as_ref()
             .and_then(|s| s.focus.as_ref())
-            .map(|focus| focus.app.clone());
-        let rules = &self.config.pause_policy.app_rules;
-        let foreground_exe = app.filter(|_| !rules.is_empty()).and_then(|app| {
-            if self.foreground_names.as_ref().map(|(last, _)| last) != Some(&app) {
-                self.foreground_names = Some((app.clone(), signals::app_names(&app)));
-            }
-            let (_, names) = self.foreground_names.as_ref()?;
-            signals::match_exe_name(names, rules)
-        });
-        // A manager worker can target a single output, but AllMonitors policy still
-        // depends on coverage and foreground overrides from the other outputs.
-        let all_monitors;
-        let signal_monitors = if workspace_aware {
-            all_monitors = monitors_from_state(&self.state);
-            &all_monitors
-        } else {
-            &self.monitors_cache
+            .map(|focus| &focus.app)
+            .filter(|_| policy.pause_on_focus || !policy.app_rules.is_empty());
+        if let Some(app) = app
+            && self.foreground_names.as_ref().map(|(last, _)| last) != Some(app)
+        {
+            self.foreground_names = Some((app.clone(), signals::app_names(app)));
+        }
+        let names = match &self.foreground_names {
+            Some((_, names)) if app.is_some() => names.as_slice(),
+            _ => &[],
         };
+        // A worker can draw on a single display, but what pauses all of them together, mutes the
+        // wallpaper or has the focus may be on another one.
+        let all_monitors = monitors_from_state(&self.state);
         let signals = signals::pause_signals(
-            signal_monitors,
+            &all_monitors,
             shell.as_ref(),
             self.system.state(),
-            foreground_exe,
+            names,
+            &policy.app_rules,
         );
         let fullscreen = if workspace_aware {
-            shell.as_ref().map_or_else(Vec::new, |state| {
-                signals::fullscreen_monitors(signal_monitors, state)
-            })
+            signals.fullscreen_monitors.clone()
         } else {
             Vec::new()
         };
-        let policy = &self.config.pause_policy;
         self.app_rule_mute = evaluate_app_rule_mute(&signals, policy);
-        // Windows on outputs that this worker does not draw on count as well.
-        self.window_mute = (policy.mute_on_fullscreen || policy.mute_on_maximized) && {
-            let everywhere = signals::pause_signals(
-                &monitors_from_state(&self.state),
-                shell.as_ref(),
-                self.system.state(),
-                signals.foreground_exe.clone(),
-            );
-            evaluate_window_mute(&everywhere, policy)
-        };
-        let evaluated: HashMap<_, _> = evaluate_pause_states_with_fullscreen(
+        self.window_mute = evaluate_window_mute(&signals, policy);
+        let mut evaluated: HashMap<_, _> = evaluate_pause_states_with_fullscreen(
             &self.monitors_cache,
             &signals,
             policy,
@@ -688,6 +695,12 @@ impl DesktopHost {
         )
         .into_iter()
         .collect();
+        self.manual_pause = MANUAL_PAUSE.load(Ordering::Relaxed);
+        if self.manual_pause {
+            for reason in evaluated.values_mut() {
+                *reason = PauseReason::Manual;
+            }
+        }
         if *self.pause_states != evaluated {
             tracing::info!(states = ?evaluated, "wallpaper pause states changed");
             self.pause_states = Arc::new(evaluated);
@@ -732,13 +745,56 @@ impl Drop for DesktopHost {
     }
 }
 
-/// Selects and connects the backend for the running desktop.
-fn default_backend() -> Result<Box<dyn ShellBackend>> {
-    let desktop = std::env::var("XDG_CURRENT_DESKTOP")
+fn session_desktop() -> Option<String> {
+    std::env::var("XDG_CURRENT_DESKTOP")
         .ok()
         .filter(|s| !s.is_empty())
         .or_else(|| std::env::var("XDG_SESSION_DESKTOP").ok())
-        .or_else(|| std::env::var_os("KDE_FULL_SESSION").map(|_| "KDE".to_owned()));
+        .or_else(|| std::env::var_os("KDE_FULL_SESSION").map(|_| "KDE".to_owned()))
+}
+
+impl DesktopHost {
+    /// Whether wallpaper workers use the Plasma plugin's private compositor.
+    #[must_use]
+    pub fn is_plasma_session() -> bool {
+        super::backend::is_plasma(session_desktop().as_deref())
+    }
+
+    /// Whether the desktop animates a new wallpaper into view, so that the one it replaces has to
+    /// stay behind it for that long.
+    #[must_use]
+    pub fn animates_new_wallpapers() -> bool {
+        super::hyprland::socket_directory().is_some()
+    }
+
+    /// The language of the user's Hyprland settings, `"lua"` or `"conf"`, or `"unknown"` if
+    /// Hyprland does not say or cannot be asked, as in a Flatpak. `None` on other desktops.
+    #[must_use]
+    pub fn hyprland_config_language() -> Option<&'static str> {
+        static ANSWER: OnceLock<&str> = OnceLock::new();
+        let directory = super::hyprland::socket_directory()?;
+        if let Some(language) = ANSWER.get() {
+            return Some(language);
+        }
+        let language = super::hyprland::query_config_language(&directory.join(".socket.sock"));
+        Some(language.map_or("unknown", |language| ANSWER.get_or_init(|| language)))
+    }
+
+    /// Whether a paused wallpaper has to keep its surface to stay on screen: there is nothing of
+    /// its own behind it on Plasma and on layer-shell desktops such as Hyprland. Looked up once.
+    #[must_use]
+    pub fn paused_wallpaper_needs_surface() -> bool {
+        static NEEDED: OnceLock<bool> = OnceLock::new();
+        *NEEDED.get_or_init(|| {
+            Self::is_plasma_session()
+                || wayland::connect().is_ok_and(|(_conn, _queue, state)| state.has_layer_shell())
+        })
+    }
+}
+
+/// Selects and connects the backend for the running desktop.
+fn default_backend() -> Result<Box<dyn ShellBackend>> {
+    let desktop = session_desktop();
     if super::backend::is_plasma(desktop.as_deref()) {
         return create_backend(BackendKind::Plasma);
     }

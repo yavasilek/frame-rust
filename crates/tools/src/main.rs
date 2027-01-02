@@ -5,9 +5,13 @@
 mod audio_owner;
 #[cfg(windows)]
 mod clone_show;
+#[cfg(windows)]
+mod hd_cover;
 #[cfg(target_os = "linux")]
 mod linux;
 mod live2d;
+#[cfg(any(windows, target_os = "linux"))]
+mod live_sound;
 #[cfg(any(windows, target_os = "linux"))]
 mod music;
 #[cfg(any(windows, target_os = "linux"))]
@@ -29,6 +33,8 @@ mod still_picture;
 #[cfg(any(windows, target_os = "linux"))]
 mod stream;
 mod transition;
+#[cfg(windows)]
+mod video_rest;
 #[cfg(windows)]
 mod widgets;
 
@@ -86,6 +92,21 @@ fn attach_video(
     };
     let bounds = win.monitor().bounds;
     VideoPlayer::attach_to_window(lib, win, bounds.width(), bounds.height(), config)
+}
+
+/// Lets the `players`, and those that `config` is for, play at another volume.
+#[cfg(any(windows, target_os = "linux"))]
+fn set_volume(
+    players: &mut HashMap<String, VideoPlayer>,
+    config: &mut VideoPlayerConfig,
+    sound: frame_scene::WallpaperSound,
+) {
+    config.volume = f64::from(sound.volume);
+    for (name, player) in players {
+        if let Err(err) = player.set_volume(config.volume) {
+            eprintln!("Volume update warning on {name}: {err}");
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -941,13 +962,13 @@ pub(crate) fn build_pause_policy(
     PausePolicy {
         pause_on_fullscreen: settings.pause_on_fullscreen,
         pause_on_maximized: settings.pause_on_maximized,
-        pause_on_focus: cfg!(windows) && settings.pause_on_focus,
+        pause_on_focus: settings.pause_on_focus,
         pause_on_battery_saver: settings.pause_on_battery_saver,
         pause_on_energy_saver: settings.pause_on_energy_saver,
         pause_on_battery: settings.pause_on_battery,
         mute_on_fullscreen: settings.mute_on_fullscreen,
         mute_on_maximized: settings.mute_on_maximized,
-        fullscreen_scope: if cfg!(windows) && settings.pause_all_displays {
+        fullscreen_scope: if settings.pause_all_displays {
             FullscreenPauseScope::AllMonitors
         } else {
             fullscreen_scope
@@ -1024,7 +1045,7 @@ fn linux_video_backend_label(backend: MpvRenderBackend) -> &'static str {
 }
 
 #[cfg(any(windows, target_os = "linux"))]
-/// `frame-tools icon-guard --pid <ui> --marker <file>`: shows the desktop icons again if the app
+/// `frame-tools icon-guard --pid <ui> --marker <file>`: shows what was hidden again if the app
 /// that hid them exits while its marker file is still there (#113).
 #[cfg(windows)]
 fn cmd_icon_guard(args: &[String]) -> Result<(), String> {
@@ -1035,10 +1056,7 @@ fn cmd_icon_guard(args: &[String]) -> Result<(), String> {
         .map(Path::new)
         .ok_or_else(|| "missing --marker for `icon-guard`".to_string())?;
     frame_desktop_host::icons::wait_for_process_exit(pid);
-    if marker.exists() {
-        frame_desktop_host::icons::set_desktop_icons_visible(true);
-        let _ = std::fs::remove_file(marker);
-    }
+    frame_desktop_host::icons::undo_marker(marker);
     Ok(())
 }
 
@@ -1109,7 +1127,7 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
     let speed = parse_str_flag(flag_args, "--speed")
         .and_then(|v| v.parse::<f64>().ok())
         .unwrap_or(1.0);
-    let muted = !has_flag(flag_args, "--unmute");
+    let mut muted = !has_flag(flag_args, "--unmute");
     let mpv_dll = parse_str_flag(flag_args, "--mpv-dll").map(Path::new);
     let d3d11_adapter = parse_str_flag(flag_args, "--adapter").map(str::to_string);
     let max_seconds = parse_opt_u64_flag(flag_args, "--seconds");
@@ -1197,6 +1215,7 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
             ready_event.as_deref(),
             max_seconds,
             own_music::OwnMusic::start(flag_args, muted || synthetic),
+            live_sound::LiveSound::start(flag_args),
         );
     };
     let stop = install_ctrlc_flag()?;
@@ -1228,7 +1247,7 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
     };
 
     // Every player starts muted; the loop unmutes the one that carries the sound.
-    let player_cfg = VideoPlayerConfig {
+    let mut player_cfg = VideoPlayerConfig {
         backend,
         scale_mode,
         scaling_quality,
@@ -1273,6 +1292,7 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
             ),
             music,
             muted,
+            live_sound: live_sound::LiveSound::start(flag_args),
         };
         return pictures.run(&mut host, session);
     }
@@ -1408,10 +1428,13 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
     let mut trimmed_after_load = false;
     let mut audio_owner = audio_owner::AudioOwner::default();
     let mut own_music = own_music::OwnMusic::start(flag_args, muted || synthetic);
+    let live_sound = live_sound::LiveSound::start(flag_args);
     #[cfg(windows)]
     let mut stall_watches: HashMap<String, stall_watch::StallWatch> = HashMap::new();
     #[cfg(windows)]
     let mut trace = stall_watch::Trace::default();
+    #[cfg(windows)]
+    let mut rest = video_rest::VideoRest::default();
     let mut limits: HashMap<String, play_limit::PlayLimit> = HashMap::new();
     let mut finished: std::collections::HashSet<String> = std::collections::HashSet::new();
     // The manager's replay shortcut rewinds these players; a new process would blink.
@@ -1486,6 +1509,28 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
             }
         }
 
+        // One that ends on purpose keeps its player: where it stands is not only a position.
+        #[cfg(windows)]
+        if !single_decode && display_ov.stop_after.is_none() {
+            let changed = !events.topology_diff.is_empty() || events.explorer_reattached;
+            rest.tend(
+                &host,
+                &mut players,
+                changed,
+                (&mpv_lib, &player_cfg, &media_path),
+            );
+            if rest.is_asleep() {
+                stall_watches.clear();
+            }
+        }
+
+        if let Some(sound) = live_sound.take() {
+            muted = sound.muted;
+            set_volume(&mut players, &mut player_cfg, sound);
+            if let Some(music) = own_music.as_mut() {
+                music.set_volume(sound.factor());
+            }
+        }
         let eff_muted = muted || events.app_rule_mute || sound_rules.silenced(events.window_mute);
         #[cfg(target_os = "linux")]
         first_frame.poll(&players)?;
@@ -1689,7 +1734,7 @@ fn cmd_run_video(args: &[String]) -> Result<(), String> {
         // Video decoding/presentation runs on mpv's own GPU thread; host thread sleeps
         // cleanly in the OS kernel with ~0.0% CPU usage!
         #[cfg(windows)]
-        host.wait_for_events(500);
+        host.wait_for_events(if rest.is_waking() { 15 } else { 500 });
         #[cfg(target_os = "linux")]
         host.wait_for_events(if first_frame.pending() { 20 } else { 500 });
     }
@@ -1711,7 +1756,7 @@ fn run_media_with_builtin_webview(
     media_path: &Path,
     project_title: Option<&str>,
     scale_mode: VideoScaleMode,
-    muted: bool,
+    mut muted: bool,
     volume: f64,
     speed: f64,
     css_filter: Option<String>,
@@ -1727,6 +1772,7 @@ fn run_media_with_builtin_webview(
     ready_event: Option<&str>,
     max_seconds: Option<u64>,
     mut own_music: Option<own_music::OwnMusic>,
+    live_sound: live_sound::LiveSound,
 ) -> Result<(), String> {
     let _ = enable_per_monitor_dpi_awareness();
     let stop = install_ctrlc_flag()?;
@@ -1747,7 +1793,7 @@ fn run_media_with_builtin_webview(
         VideoScaleMode::Stretch => "fill",
         VideoScaleMode::Center => "none",
     };
-    let vol_norm = (volume / 100.0).clamp(0.0, 1.0);
+    let mut vol_norm = (volume / 100.0).clamp(0.0, 1.0);
     let mut views: HashMap<String, frame_web::MediaWallpaperView> = HashMap::new();
     let mut audio_owner = audio_owner::AudioOwner::default();
     let audible = audio_owner
@@ -1768,6 +1814,10 @@ fn run_media_with_builtin_webview(
         };
         let view =
             frame_web::MediaWallpaperView::build_for_window(win, cfg).map_err(|e| e.to_string())?;
+        #[cfg(windows)]
+        if let Some(browser) = view.browser_process() {
+            frame_audio::set_own_browser(browser);
+        }
         views.insert(win.monitor().device_name.clone(), view);
     }
 
@@ -1819,6 +1869,16 @@ fn run_media_with_builtin_webview(
         crate::trim_after_display_change(!events.topology_diff.is_empty());
         if events.quit_requested {
             break;
+        }
+        if let Some(sound) = live_sound.take() {
+            muted = sound.muted;
+            vol_norm = f64::from(sound.factor());
+            for view in views.values() {
+                view.set_volume(vol_norm);
+            }
+            if let Some(music) = own_music.as_mut() {
+                music.set_volume(sound.factor());
+            }
         }
         if !events.topology_diff.is_empty() {
             for removed in &events.topology_diff.removed {
@@ -2075,6 +2135,9 @@ fn print_help() {
              --seconds N               Auto-exit after N seconds\n    \
              --we-assets <path>        Override Steam WE assets directory\n    \
              --synthetic               Use synthetic 24H2 host window\n  \
+           run-music [options]         Run the native Now Playing wallpaper\n    \
+             --music-background-wallpaper <dir>\n    \
+                                       Use a Wallpaper Engine scene behind Music\n  \
            run-web <path> [options]    Run Phase 3 WebView2 web wallpaper (WE folder or .html)\n    \
              --fps N                   Target FPS reported via applyGeneralProperties (default: 60)\n    \
              --devtools                Enable WebView2 DevTools\n    \
@@ -2272,7 +2335,7 @@ fn print_help() {
           run-color [--fps N] [--seconds N] [--monitor NAME] [--no-pause]
           run-scene <scene-dir-or-pkg> [--fps N] [--seconds N] [--monitor NAME] [--we-assets <path>] [--no-pause] [--high-perf] [--mute] [--volume 0..100]
           run-live2d <model3-or-dir> [--fps N] [--seconds N] [--monitor NAME] [--high-perf] [--no-pause] [--no-tray]
-          run-music [--source all|spotify|apple_music] [--fps N] [--seconds N] [--monitor NAME] [--no-visualizer] [--viz-style bars|mirror|wave] [--backdrop blur|gradient|minimal] [--exclude-browsers]
+          run-music [--source all|spotify|apple_music] [--fps N] [--seconds N] [--monitor NAME] [--no-visualizer] [--viz-style bars|mirror|wave] [--backdrop blur|gradient|minimal] [--exclude-browsers] [--fetch-hd-covers] [--music-background-wallpaper SCENE_DIR]
           run-video <video-gif-image-or-project-dir> [--seconds N] [--monitor NAME] [--scale fill|fit|stretch|center] [--backend software] [--unmute] [--volume 0..100] [--no-pause]
           run-stream <stream-project-dir> [--monitor NAME] [--unmute] [--seconds N] (needs yt-dlp)
           run-web <web-dir-or-html> [--fps N] [--seconds N] [--monitor NAME] [--no-pause] [--interactive|--no-interactive]
