@@ -1530,5 +1530,10 @@
   "widgets.l.sky": "Ciel",
   "widgets.l.sun": "Soleil",
   "widgets.l.windows": "Fenêtres",
-  "widgets.l.start-on-sunday": "La semaine commence le dimanche"
+  "widgets.l.start-on-sunday": "La semaine commence le dimanche",
+  "displays.display": "Écran",
+  "language.ptBr": "Português (Brasil)",
+  "language.vi": "Tiếng Việt",
+  "music.previewBadgeSample": "EN COURS · SPOTIFY",
+  "settings.hiddenCountZero": "0 fonds d’écran masqués"
 }

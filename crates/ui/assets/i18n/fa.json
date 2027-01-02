@@ -1530,5 +1530,10 @@
   "widgets.l.sky": "آسمان",
   "widgets.l.sun": "خورشید",
   "widgets.l.windows": "پنجره‌ها",
-  "widgets.l.start-on-sunday": "آغاز از یکشنبه"
+  "widgets.l.start-on-sunday": "آغاز از یکشنبه",
+  "displays.display": "نمایشگر",
+  "language.ptBr": "Português (Brasil)",
+  "language.vi": "Tiếng Việt",
+  "music.previewBadgeSample": "در حال پخش · SPOTIFY",
+  "settings.hiddenCountZero": "۰ تصویر زمینه پنهان شده"
 }
